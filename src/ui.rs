@@ -28,8 +28,9 @@ pub const LAYER_NAMESPACE: &str = "omafanu";
 /// Timeout for each `hyprctl` call (§8 focus-trap prevention).
 pub const HYPRCTL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// One compositor monitor: [`Monitor`] geometry in Hyprland layout (mode)
-/// pixels plus the scale/transform needed to reach logical pixels.
+/// One compositor monitor: [`Monitor`] geometry from Hyprland. `x`/`y` are
+/// global layout (logical) coordinates — the same space as `cursorpos` —
+/// while `w`/`h` are mode (physical) pixels, converted by `scale`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompositorMonitor {
     pub mon: Monitor,
@@ -56,16 +57,25 @@ pub fn to_logical_size(mon: &CompositorMonitor) -> (f64, f64) {
     }
 }
 
-/// Convert a global layout point (e.g. cursor) to logical pixels relative to
-/// a monitor's origin. Only the scale applies — the origin offset is the
-/// same in both systems up to scale.
+/// Convert a global layout point (e.g. cursor) to surface-logical pixels:
+/// a pure origin offset. Both the cursor and the monitor origin are already
+/// logical, so no scale division happens here (dividing again would squeeze
+/// the fan toward the top-left on scaled monitors).
 pub fn to_logical_point(mon: &CompositorMonitor, x: f64, y: f64) -> (f64, f64) {
-    let scale = if mon.scale.is_finite() && mon.scale > 0.0 {
-        mon.scale
-    } else {
-        1.0
-    };
-    ((x - mon.mon.x) / scale, (y - mon.mon.y) / scale)
+    (x - mon.mon.x, y - mon.mon.y)
+}
+
+/// The monitor as a logical-space rect for cursor matching: logical origin
+/// plus logical size. `monitor_for_cursor` must see this shape, never the
+/// raw mode-pixel rect.
+pub fn logical_rect(mon: &CompositorMonitor) -> Monitor {
+    let (w, h) = to_logical_size(mon);
+    Monitor {
+        x: mon.mon.x,
+        y: mon.mon.y,
+        w,
+        h,
+    }
 }
 
 /// Index of the monitor containing `cursor`, or `None` when the cursor is on
@@ -641,7 +651,8 @@ mod tests {
         };
         // Local 0.57.2 observation: 3840x2160 @1.6 shows as 2400x1350.
         assert_eq!(to_logical_size(&mon), (2400.0, 1350.0));
-        assert_eq!(to_logical_point(&mon, 1920.0, 1080.0), (1200.0, 675.0));
+        // Cursor and monitor origin share logical layout space: pure offset.
+        assert_eq!(to_logical_point(&mon, 1920.0, 1080.0), (1920.0, 1080.0));
 
         let rotated = CompositorMonitor {
             transform: 1,
@@ -651,6 +662,66 @@ mod tests {
 
         let bogus = CompositorMonitor { scale: 0.0, ..mon };
         assert_eq!(to_logical_size(&bogus), (3840.0, 2160.0));
+
+        // Offset monitor: cursor minus logical origin.
+        let shifted = CompositorMonitor {
+            mon: Monitor {
+                x: 2400.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            scale: 1.0,
+            transform: 0,
+        };
+        assert_eq!(to_logical_point(&shifted, 2500.0, 100.0), (100.0, 100.0));
+    }
+
+    #[test]
+    fn logical_rect_pairs_logical_origin_with_logical_size() {
+        let mon = CompositorMonitor {
+            mon: Monitor {
+                x: 2400.0,
+                y: 0.0,
+                w: 3840.0,
+                h: 2160.0,
+            },
+            scale: 1.6,
+            transform: 0,
+        };
+        let rect = logical_rect(&mon);
+        assert_eq!(
+            rect,
+            Monitor {
+                x: 2400.0,
+                y: 0.0,
+                w: 2400.0,
+                h: 1350.0,
+            }
+        );
+        // A logical-space cursor inside the rect matches it.
+        assert_eq!(
+            monitor_for_cursor(
+                &[rect],
+                &Cursor {
+                    x: 2500.0,
+                    y: 100.0
+                }
+            ),
+            Some(0)
+        );
+        // A cursor past the logical edge matches nothing — while the old
+        // mode-pixel rect (2400..6240) would wrongly claim it.
+        assert_eq!(
+            monitor_for_cursor(
+                &[rect],
+                &Cursor {
+                    x: 5000.0,
+                    y: 100.0
+                }
+            ),
+            None
+        );
     }
 
     #[test]

@@ -43,10 +43,12 @@ fn main() {
     // Theme: data-only sync with overrides and contrast guard (§6).
     let palette = theme::resolve_palette(&cfg.theme);
 
-    // Compositor: which monitor holds the cursor (§3).
+    // Compositor: which monitor holds the cursor (§3). Matching happens in
+    // logical space: the raw mode-pixel rect would misplace multi-monitor
+    // and scaled setups.
     let (mons, cursor) =
         ui::fetch_compositor_state().unwrap_or_else(|e| fail(1, format!("compositor: {e}")));
-    let flat: Vec<hardening::Monitor> = mons.iter().map(|m| m.mon).collect();
+    let flat: Vec<hardening::Monitor> = mons.iter().map(ui::logical_rect).collect();
     let index = ui::monitor_for_cursor(&flat, &cursor)
         .unwrap_or_else(|| fail(1, "cursor is on no known monitor"));
     let active = &mons[index];
