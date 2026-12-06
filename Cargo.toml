@@ -5,6 +5,8 @@ edition = "2021"
 description = "Single-shot cursor-anchored radial launcher for Hyprland on Omarchy"
 
 [dependencies]
+gtk4 = { version = "0.11.5", package = "gtk4" }
+gtk4-layer-shell = "0.9.0"
 libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.156"

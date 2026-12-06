@@ -5,3 +5,4 @@ pub mod geometry;
 pub mod hardening;
 pub mod terminal;
 pub mod theme;
+pub mod ui;
