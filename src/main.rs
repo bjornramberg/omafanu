@@ -8,6 +8,16 @@ fn fail(code: i32, msg: impl std::fmt::Display) -> ! {
 }
 
 fn main() {
+    // GTK4 opts into `ext_background_effect_manager_v1`, which tells the
+    // compositor the client owns background effects — and GTK's default is
+    // *no* blur, silently defeating our `layerrule blur`. Opt back out (per
+    // https://wiki.hypr.land/faq/#blur) unless the user already chose, so the
+    // compositor blurs behind the translucent overlay again. Must precede any
+    // GTK initialization.
+    if std::env::var_os("GDK_WAYLAND_DISABLE").is_none() {
+        std::env::set_var("GDK_WAYLAND_DISABLE", "ext_background_effect_manager_v1");
+    }
+
     // Lock-screen guard: never open over a locked session (§8).
     if hardening::lock_screen_active() {
         fail(3, "session is locked; refusing to open");
