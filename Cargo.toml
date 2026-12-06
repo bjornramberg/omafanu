@@ -1,0 +1,7 @@
+[package]
+name = "omafanu"
+version = "0.1.0"
+edition = "2021"
+description = "Single-shot cursor-anchored radial launcher for Hyprland on Omarchy"
+
+[dependencies]

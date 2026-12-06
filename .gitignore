@@ -1,0 +1,19 @@
+# Build output
+/target/
+# Local design docs (never pushed)
+design_docs/
+# Local env / editor / OS noise
+.env
+.env.*
+*.log
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+# Rust Agnostic backup
+*.orig
+*.rej
+# Hyprland / runtime probes
+/tmp/
