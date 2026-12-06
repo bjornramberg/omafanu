@@ -5,3 +5,5 @@ edition = "2021"
 description = "Single-shot cursor-anchored radial launcher for Hyprland on Omarchy"
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_yaml = "0.9.34"
