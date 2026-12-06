@@ -14,6 +14,20 @@ design document. Build gates follow §9 of that document:
 6. Layer-shell UI
 7. Launch, detach & fade
 
+## Run
+
+```sh
+# Validate the config without opening anything is not a thing:
+# omafanu always opens the fan. Config errors exit 2 with a field path.
+omafanu
+echo $? # 0 = ran or dismissed, 1 = compositor/launch failure,
+        # 2 = bad config, 3 = session locked
+```
+
+Hyprland integration lives in `hypr/omafanu.conf`: Lua layer rules for
+Omarchy/Hyprland 0.57+ (primary) and classic `.conf` rules for generic
+0.53+ installs, plus the suggested `SUPER+SPACE` bind.
+
 ## Build
 
 ```sh

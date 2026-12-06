@@ -129,6 +129,9 @@ pub struct OverlaySpec {
     pub layout: FanLayout,
     pub palette: Palette,
     pub labels: Vec<Vec<String>>,
+    /// Per-blade hover color (base palette hover where the blade has no
+    /// `color` override), parallel to `layout.blades`.
+    pub hover_colors: Vec<String>,
     pub hover: Cell<Option<(usize, usize)>>,
 }
 
@@ -143,6 +146,7 @@ impl OverlaySpec {
         layout: FanLayout,
         palette: Palette,
         labels: Vec<Vec<String>>,
+        hover_colors: Vec<String>,
     ) -> Self {
         Self {
             monitor,
@@ -153,6 +157,7 @@ impl OverlaySpec {
             layout,
             palette,
             labels,
+            hover_colors,
             hover: Cell::new(None),
         }
     }
@@ -216,12 +221,26 @@ pub fn run_hyprctl(args: &[&str]) -> Result<String, HardeningError> {
 }
 
 /// Fetch monitors + cursor from the compositor. Trims Hyprland's stray
-/// leading/trailing whitespace before the defensive parse (§8).
-pub fn fetch_compositor_state() -> Result<(Vec<Monitor>, Cursor), HardeningError> {
+/// leading/trailing whitespace before the defensive parse (§8). Scales and
+/// transforms are aligned with monitor order, defaulting to `(1.0, 0)`.
+pub fn fetch_compositor_state() -> Result<(Vec<CompositorMonitor>, Cursor), HardeningError> {
     use crate::hardening::{parse_cursor, parse_monitors};
     let monitors_raw = run_hyprctl(&["monitors", "-j"])?;
     let cursor_raw = run_hyprctl(&["cursorpos", "-j"])?;
-    let monitors = parse_monitors(monitors_raw.trim())?;
+    let parsed = parse_monitors(monitors_raw.trim())?;
+    let scales = parse_monitor_scales(&monitors_raw);
+    let monitors = parsed
+        .into_iter()
+        .enumerate()
+        .map(|(i, mon)| {
+            let (scale, transform) = scales.get(i).copied().unwrap_or((1.0, 0));
+            CompositorMonitor {
+                mon,
+                scale,
+                transform,
+            }
+        })
+        .collect();
     let cursor = parse_cursor(cursor_raw.trim())?;
     Ok((monitors, cursor))
 }
@@ -324,7 +343,9 @@ pub mod shell {
             for (k, block) in blade.blocks.iter().enumerate() {
                 let hovered = spec.hover.get() == Some((bi, k));
                 let color = if hovered {
-                    &spec.palette.blade_hover
+                    spec.hover_colors
+                        .get(bi)
+                        .unwrap_or(&spec.palette.blade_hover)
                 } else {
                     &spec.palette.blade_bg
                 };
@@ -369,18 +390,15 @@ pub mod shell {
         }
     }
 
-    /// Open the full-monitor overlay on `gdk_monitor` (or the compositor's
-    /// choice when `None`) and run until the user picks or dismisses.
+    /// Open the full-monitor overlay on the GDK monitor whose size matches the
+    /// logical monitor (or the compositor's choice when none matches) and run
+    /// until the user picks or dismisses.
     ///
     /// Left-click selects via [`crate::geometry::hit_test`] in the shifted
     /// frame, right-click / `Esc` / focus loss dismisses. The window is
     /// destroyed before this returns so the blur fade starts immediately
     /// (Gate 7 spawns only after return).
-    pub fn run_overlay(
-        app_id: &str,
-        monitor_index: Option<usize>,
-        spec: OverlaySpec,
-    ) -> OverlayOutcome {
+    pub fn run_overlay(app_id: &str, spec: OverlaySpec) -> OverlayOutcome {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -402,9 +420,18 @@ pub mod shell {
             window.set_exclusive_zone(-1);
             window.set_decorated(false);
 
-            if let Some(index) = monitor_index {
-                if let Some(display) = gtk4::gdk::Display::default() {
-                    let monitors = display.monitors();
+            if let Some(display) = gtk4::gdk::Display::default() {
+                let monitors = display.monitors();
+                let mut sizes = Vec::new();
+                for i in 0..monitors.n_items() {
+                    if let Some(obj) = monitors.item(i) {
+                        if let Ok(mon) = obj.downcast::<gtk4::gdk::Monitor>() {
+                            let geo = mon.geometry();
+                            sizes.push((f64::from(geo.width()), f64::from(geo.height())));
+                        }
+                    }
+                }
+                if let Some(index) = pick_gdk_monitor_index(&sizes, spec.monitor) {
                     if let Some(obj) = monitors.item(index as u32) {
                         if let Ok(mon) = obj.downcast::<gtk4::gdk::Monitor>() {
                             window.set_monitor(Some(&mon));
