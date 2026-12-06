@@ -1,5 +1,7 @@
 # Build output
 /target/
+# Local run helper (will graduate to a committed install script later)
+/run-omafanu.sh
 # Local design docs (never pushed)
 design_docs/
 # Local env / editor / OS noise
