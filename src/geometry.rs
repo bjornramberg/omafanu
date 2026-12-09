@@ -6,7 +6,24 @@
 use crate::config::{BaseSize, GeometryConfig};
 use std::f64::consts::PI;
 
-const CAP_SPAN_RAD: f64 = PI / 3.0; // 60° readability cap (§5.5)
+/// Target blade arc width at the reference radius, scaled from the `M`
+/// baseline of 96px by innermost-block length. Keeps perceived blade width
+/// consistent across `S/M/L/XL` instead of a constant angle.
+pub fn target_arc_px(base: BaseSize) -> f64 {
+    96.0 * base_length(base) / base_length(BaseSize::M)
+}
+
+/// Reference radius where blade width is measured: mid-radius of the second
+/// block (0-indexed segment 1), the middle of the fan for typical blades.
+/// Pure function of geometry, so every blade shares one width.
+pub fn reference_radius(geo: &GeometryConfig) -> f64 {
+    let l0 = base_length(geo.base_size);
+    let p = step_factor(geo.step_percent);
+    let r_inner = inner_radius(geo);
+    // Block k=0 spans [r_inner, r_inner+L0]; block k=1 starts after the gap.
+    let r1_start = r_inner + l0 + geo.radial_gap_px;
+    r1_start + block_length(l0, p, 1) / 2.0
+}
 
 /// Block 0 radial length `L0` per base-size preset (§5.1).
 pub fn base_length(base: BaseSize) -> f64 {
@@ -129,9 +146,13 @@ pub fn layout(
     let p = step_factor(geo.step_percent);
     let start = geo.start_angle_deg.to_radians();
 
-    // Non-overlapping angular span (§5.5).
+    // Arc-capped blade width (§5.5): constant *pixel* width at the reference
+    // radius, capped by the non-overlapping slot. Centers stay equally
+    // spaced at 360°/N; hit-testing follows `span` automatically.
     let slot = 2.0 * PI / n as f64;
-    let span = (slot - geo.angular_gap_px / r_inner).min(CAP_SPAN_RAD);
+    let theta_slot_max = slot - geo.angular_gap_px / r_inner;
+    let theta_blade = (target_arc_px(geo.base_size) / reference_radius(geo)).min(theta_slot_max);
+    let span = theta_blade;
     if span <= 0.0 {
         return Err(GeometryError {
             msg: format!("blades would overlap: got {n}, maximum is {n_max} (N_max)"),
@@ -379,5 +400,54 @@ mod tests {
         assert!((block_length(l0, 0.2, 0) - l0).abs() < 1e-9);
         assert!((block_length(l0, 0.2, 1) - l0 * 1.2).abs() < 1e-9);
         assert!((block_length(l0, 0.2, 2) - l0 * 1.44).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reference_radius_is_block_1_mid() {
+        // M/20: r_inner=34, L0=58, gap=6, L1=69.6 → 34+58+6+34.8.
+        let g = geo(BaseSize::M, 20);
+        assert!((reference_radius(&g) - 132.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn target_arc_scales_with_preset() {
+        assert!((target_arc_px(BaseSize::M) - 96.0).abs() < 1e-9);
+        for base in [BaseSize::S, BaseSize::M, BaseSize::L, BaseSize::XL] {
+            let expected = 96.0 * base_length(base) / base_length(BaseSize::M);
+            assert!((target_arc_px(base) - expected).abs() < 1e-9, "{base:?}");
+        }
+    }
+
+    #[test]
+    fn blade_width_is_arc_capped() {
+        let g = geo(BaseSize::M, 20);
+        let r_ref = reference_radius(&g);
+        // Single blade: slot is huge, so the arc cap binds.
+        let l = layout(&g, &[2], monitor(), center()).unwrap();
+        let span = l.blades[0].span;
+        assert!((span * r_ref - target_arc_px(BaseSize::M)).abs() < 1e-6);
+        // ~41° for M, narrower than the old 60° readability cap.
+        assert!(span < std::f64::consts::PI / 3.0);
+    }
+
+    #[test]
+    fn narrow_slot_caps_width_instead() {
+        // At N_max the slot (minus gap) binds instead of the arc target.
+        for base in [BaseSize::S, BaseSize::M, BaseSize::L, BaseSize::XL] {
+            for step in [10u32, 20, 30] {
+                let g = geo(base, step);
+                let n = max_blades(&g);
+                let l = layout(&g, &vec![1; n], monitor(), center()).unwrap();
+                let slot_max =
+                    2.0 * std::f64::consts::PI / n as f64 - g.angular_gap_px / inner_radius(&g);
+                for b in &l.blades {
+                    assert!(b.span <= slot_max + 1e-9, "{base:?}/{step}");
+                    assert!(
+                        b.span <= target_arc_px(base) / reference_radius(&g) + 1e-9,
+                        "{base:?}/{step}"
+                    );
+                }
+            }
+        }
     }
 }

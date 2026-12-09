@@ -114,6 +114,7 @@ mod tests {
     fn block(label: &str, exec: Exec, terminal: bool) -> Block {
         Block {
             label: label.to_string(),
+            icon: None,
             exec,
             terminal,
         }

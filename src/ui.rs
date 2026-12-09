@@ -122,6 +122,44 @@ pub fn label_font_size(block0_len: f64) -> f64 {
     }
 }
 
+/// Inset corner radii `(inner, outer)` for a rounded annular-sector block.
+///
+/// Inner corners get 4px, outer tip corners 10px, each clamped to at most
+/// 35% of the block's smallest edge (radial thickness or either arc length)
+/// so fillets can never swallow the shape on small spans.
+pub fn corner_radii(r0: f64, r1: f64, span: f64) -> (f64, f64) {
+    let min_edge = (r1 - r0).min(r0 * span).min(r1 * span).max(0.0);
+    let cap = 0.35 * min_edge;
+    (4.0_f64.min(cap).max(0.0), 10.0_f64.min(cap).max(0.0))
+}
+
+/// Area-centroid radius of an annular sector: labels and icons sit here so
+/// text mass balances across the block's area, not its mid-radius.
+pub fn centroid_radius(r0: f64, r1: f64) -> f64 {
+    if r1 <= r0 {
+        return r0;
+    }
+    (2.0 / 3.0) * (r1.powi(3) - r0.powi(3)) / (r1.powi(2) - r0.powi(2))
+}
+
+/// Linear-sRGB mix of two hex colors: `t = 0` is fully `base`, `t = 1` fully
+/// `over`. Invalid hex falls back to neutral gray (same as [`rgba`]).
+pub fn mix_hex(base: &str, over: &str, t: f64) -> (f64, f64, f64) {
+    let t = t.clamp(0.0, 1.0);
+    let parse = |hex: &str| {
+        crate::theme::parse_hex_color(hex)
+            .map(|[r, g, b]| (r, g, b))
+            .unwrap_or((0x80, 0x80, 0x80))
+    };
+    let (br, bg, bb) = parse(base);
+    let (ovr, ovg, ovb) = parse(over);
+    (
+        (f64::from(br) * (1.0 - t) + f64::from(ovr) * t) / 255.0,
+        (f64::from(bg) * (1.0 - t) + f64::from(ovg) * t) / 255.0,
+        (f64::from(bb) * (1.0 - t) + f64::from(ovb) * t) / 255.0,
+    )
+}
+
 /// Everything the draw function needs. `origin` is the *shifted* fan origin
 /// in surface coordinates (cursor − monitor origin + layout shift);
 /// `true_cursor` is the unshifted cursor for the tether line. `hover` uses
@@ -139,6 +177,12 @@ pub struct OverlaySpec {
     pub layout: FanLayout,
     pub palette: Palette,
     pub labels: Vec<Vec<String>>,
+    /// Per-block icon glyphs (e.g. emoji or nerd-font), parallel to `labels`.
+    /// `None` draws the label alone.
+    pub icons: Vec<Vec<Option<String>>>,
+    /// Per-blade tags drawn along the blade near the hub, parallel to
+    /// `layout.blades`. `None` draws nothing.
+    pub tags: Vec<Option<String>>,
     /// Per-blade hover color (base palette hover where the blade has no
     /// `color` override), parallel to `layout.blades`.
     pub hover_colors: Vec<String>,
@@ -156,6 +200,8 @@ impl OverlaySpec {
         layout: FanLayout,
         palette: Palette,
         labels: Vec<Vec<String>>,
+        icons: Vec<Vec<Option<String>>>,
+        tags: Vec<Option<String>>,
         hover_colors: Vec<String>,
     ) -> Self {
         Self {
@@ -167,6 +213,8 @@ impl OverlaySpec {
             layout,
             palette,
             labels,
+            icons,
+            tags,
             hover_colors,
             hover: Cell::new(None),
         }
@@ -283,9 +331,9 @@ pub fn parse_monitor_scales(src: &str) -> Vec<(f64, u32)> {
 
 /// Cairo sector rendering + GTK layer-shell shell.
 ///
-/// This section needs a display and is exercised live (Gate 7), not by unit
-/// tests. It renders the same [`OverlaySpec`] the tests cover.
-#[cfg(not(test))]
+/// [`draw_overlay`] is exercised headlessly by the render smoke test below
+/// (the Cairo image backend needs no display); only [`run_overlay`] needs a
+/// compositor.
 pub mod shell {
     use super::*;
     use gtk4::cairo;
@@ -293,40 +341,89 @@ pub mod shell {
     use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
     use std::f64::consts::PI;
 
-    /// Fill one annular sector `[r0, r1] × [a0, a1]` around `origin`.
-    ///
-    /// The outermost block of each blade gets a rounded outer cap: after the
-    /// fill, the outer arc is stroked with round caps in the same color.
-    fn fill_sector(
+    /// Normalize a fillet sweep to increasing angle (our traversal direction).
+    fn sweep_to(start: f64, end: f64) -> (f64, f64) {
+        let mut end = end;
+        while end <= start {
+            end += 2.0 * PI;
+        }
+        (start, end)
+    }
+
+    /// Trace a closed annular-sector path with inset corner arcs around
+    /// `origin`: `ci`-radius fillets on the inner corners, `co` on the outer
+    /// tip. Caller paints from the traced path (fill, then hairline stroke).
+    #[allow(clippy::too_many_arguments)]
+    fn trace_rounded_sector(
         cr: &cairo::Context,
         origin: (f64, f64),
         r0: f64,
         r1: f64,
         a0: f64,
         a1: f64,
-        rounded_tip: bool,
+        ci: f64,
+        co: f64,
     ) {
+        let (ox, oy) = origin;
+        let pt = |r: f64, a: f64| (ox + r * a.cos(), oy + r * a.sin());
+        // Fillet around `center` from `from` to `to` (convex, traversal order).
+        let fillet =
+            |cr: &cairo::Context, center: (f64, f64), r: f64, from: (f64, f64), to: (f64, f64)| {
+                let s = (from.1 - center.1).atan2(from.0 - center.0);
+                let e = (to.1 - center.1).atan2(to.0 - center.0);
+                let (s, e) = sweep_to(s, e);
+                cr.arc(center.0, center.1, r, s, e);
+            };
+        let dai = ci / r0; // inner angular inset
+        let dao = co / r1; // outer angular inset
+
+        // Inner-start: walk outward along radial a0.
+        let start = pt(r0 + ci, a0);
         cr.new_path();
-        cr.arc(origin.0, origin.1, r1, a0, a1);
-        cr.arc_negative(origin.0, origin.1, r0, a1, a0);
+        cr.move_to(start.0, start.1);
+        let up_a0 = pt(r1 - co, a0);
+        cr.line_to(up_a0.0, up_a0.1);
+        // Outer-start fillet: radial a0 -> outer arc.
+        fillet(cr, pt(r1 - co, a0 + dao), co, up_a0, pt(r1, a0 + dao));
+        // Outer arc.
+        cr.arc(ox, oy, r1, a0 + dao, a1 - dao);
+        // Outer-end fillet: outer arc -> radial a1.
+        fillet(
+            cr,
+            pt(r1 - co, a1 - dao),
+            co,
+            pt(r1, a1 - dao),
+            pt(r1 - co, a1),
+        );
+        // Radial a1, inward.
+        let down_a1 = pt(r0 + ci, a1);
+        cr.line_to(down_a1.0, down_a1.1);
+        // Inner-end fillet: radial a1 -> inner arc.
+        fillet(cr, pt(r0 + ci, a1 - dai), ci, down_a1, pt(r0, a1 - dai));
+        // Inner arc back.
+        cr.arc_negative(ox, oy, r0, a1 - dai, a0 + dai);
+        // Inner-start fillet: inner arc -> radial a0.
+        fillet(cr, pt(r0 + ci, a0 + dai), ci, pt(r0, a0 + dai), start);
         cr.close_path();
-        let _ = cr.fill();
-        if rounded_tip {
-            let corner = ((r1 - r0) / 3.0).clamp(2.0, 10.0);
-            cr.set_line_width(corner * 2.0);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.new_path();
-            cr.arc(origin.0, origin.1, r1 - corner, a0, a1);
-            let _ = cr.stroke();
-        }
     }
 
-    /// Draw the whole overlay: scrim, tether, blades, labels.
+    /// Draw the whole overlay: scrim, hub, tether, blades, labels, tags.
     pub fn draw_overlay(cr: &cairo::Context, spec: &OverlaySpec) {
         // Scrim over the full monitor so compositor blur stays legible.
         let (r, g, b, _) = rgba(&spec.palette.scrim, 1.0);
         cr.set_source_rgba(r, g, b, f64::from(spec.palette.scrim_alpha));
         cr.paint().unwrap_or_default();
+
+        // Deadzone hub: 1px ring + center dot. The hub selects nothing.
+        let (fr, fg, fb, _) = rgba(&spec.palette.blade_fg, 1.0);
+        cr.set_source_rgba(fr, fg, fb, 0.30);
+        cr.set_line_width(1.0);
+        cr.new_path();
+        cr.arc(spec.origin.0, spec.origin.1, spec.deadzone, 0.0, 2.0 * PI);
+        let _ = cr.stroke();
+        cr.set_source_rgba(fr, fg, fb, 0.50);
+        cr.arc(spec.origin.0, spec.origin.1, 3.0, 0.0, 2.0 * PI);
+        let _ = cr.fill();
 
         // Tether from the shifted origin back to the true cursor.
         let shift = (
@@ -349,54 +446,104 @@ pub mod shell {
         for (bi, blade) in spec.layout.blades.iter().enumerate() {
             let a0 = blade.center_angle - blade.span / 2.0;
             let a1 = blade.center_angle + blade.span / 2.0;
-            let last = blade.blocks.len().saturating_sub(1);
             for (k, block) in blade.blocks.iter().enumerate() {
                 let hovered = spec.hover.get() == Some((bi, k));
-                let color = if hovered {
-                    spec.hover_colors
-                        .get(bi)
-                        .unwrap_or(&spec.palette.blade_hover)
-                } else {
-                    &spec.palette.blade_bg
-                };
-                let (r, g, b, _) = rgba(color, 1.0);
-                cr.set_source_rgba(r, g, b, if hovered { 0.98 } else { 0.92 });
-                fill_sector(cr, spec.origin, block.r0, block.r1, a0, a1, k == last);
+                let accent = spec
+                    .hover_colors
+                    .get(bi)
+                    .unwrap_or(&spec.palette.blade_hover);
+                let (ci, co) = corner_radii(block.r0, block.r1, blade.span);
 
-                // Label, clipped to the sector so text never widens a blade.
-                if let Some(label) = spec.labels.get(bi).and_then(|l| l.get(k)) {
-                    cr.save().unwrap_or_default();
-                    cr.new_path();
-                    cr.arc(spec.origin.0, spec.origin.1, block.r1, a0, a1);
-                    cr.arc_negative(spec.origin.0, spec.origin.1, block.r0, a1, a0);
-                    cr.close_path();
+                // Fill: base 0.82 alpha, hovered mixes in accent 0.18.
+                if hovered {
+                    let (mr, mg, mb) = mix_hex(&spec.palette.blade_bg, accent, 0.18);
+                    cr.set_source_rgba(mr, mg, mb, 0.82);
+                } else {
+                    let (br, bg, bb, _) = rgba(&spec.palette.blade_bg, 1.0);
+                    cr.set_source_rgba(br, bg, bb, 0.82);
+                }
+                trace_rounded_sector(cr, spec.origin, block.r0, block.r1, a0, a1, ci, co);
+                let _ = cr.fill_preserve();
+                // Hairline: muted border, or 1.5px accent when hovered.
+                // Accent is reserved for the hover state — no glows, no shadows.
+                if hovered {
+                    let (ar, ag, ab, _) = rgba(accent, 1.0);
+                    cr.set_source_rgba(ar, ag, ab, 1.0);
+                    cr.set_line_width(1.5);
+                } else {
+                    let (br, bg, bb, _) = rgba(&spec.palette.blade_border, 1.0);
+                    cr.set_source_rgba(br, bg, bb, 1.0);
+                    cr.set_line_width(1.0);
+                }
+                let _ = cr.stroke();
+
+                // Icon + horizontal label at the area centroid, clipped to
+                // the rounded block so text never widens a blade.
+                let label = spec
+                    .labels
+                    .get(bi)
+                    .and_then(|l| l.get(k))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if !label.trim().is_empty() {
+                    let icon = spec
+                        .icons
+                        .get(bi)
+                        .and_then(|row| row.get(k))
+                        .and_then(|o| o.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let text = match icon {
+                        Some(glyph) => format!("{glyph} {label}"),
+                        None => label.to_string(),
+                    };
+                    let _ = cr.save();
+                    trace_rounded_sector(cr, spec.origin, block.r0, block.r1, a0, a1, ci, co);
                     cr.clip();
-                    let (fr, fg, fb, _) = rgba(&spec.palette.blade_fg, 1.0);
-                    cr.set_source_rgba(fr, fg, fb, 1.0);
-                    let mid = (block.r0 + block.r1) / 2.0;
-                    let x = spec.origin.0 + mid * blade.center_angle.cos();
-                    let y = spec.origin.1 + mid * blade.center_angle.sin();
-                    if let Ok(ext) = cr.text_extents(label) {
+                    let (lr, lg, lb, _) = rgba(&spec.palette.blade_fg, 1.0);
+                    cr.set_source_rgba(lr, lg, lb, 1.0);
+                    let rc = centroid_radius(block.r0, block.r1);
+                    let x = spec.origin.0 + rc * blade.center_angle.cos();
+                    let y = spec.origin.1 + rc * blade.center_angle.sin();
+                    if let Ok(ext) = cr.text_extents(&text) {
                         cr.move_to(x - ext.width() / 2.0, y + ext.height() / 2.0);
-                        cr.show_text(label).unwrap_or_default();
+                        cr.show_text(&text).unwrap_or_default();
                     }
                     cr.restore().unwrap_or_default();
                 }
             }
-            // Blade separator glow on hover.
-            if spec.hover.get().is_some_and(|(hbi, _)| hbi == bi) {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
-                cr.set_line_width(1.0);
-                cr.new_path();
-                cr.arc(
-                    spec.origin.0,
-                    spec.origin.1,
-                    blade.blocks[last].r1 + 2.0,
-                    a0,
-                    a1,
-                );
-                let _ = cr.stroke();
+        }
+
+        // Blade tags: muted 10px uppercase along the blade, just outside hub.
+        cr.set_font_size(10.0);
+        for (bi, blade) in spec.layout.blades.iter().enumerate() {
+            let tag = spec
+                .tags
+                .get(bi)
+                .and_then(|t| t.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let Some(tag) = tag else { continue };
+            let text = tag.to_uppercase();
+            let r_tag = spec.deadzone + 10.0;
+            let px = spec.origin.0 + r_tag * blade.center_angle.cos();
+            let py = spec.origin.1 + r_tag * blade.center_angle.sin();
+            let (mr, mg, mb, _) = rgba(&spec.palette.blade_border, 1.0);
+            cr.set_source_rgba(mr, mg, mb, 1.0);
+            let _ = cr.save();
+            cr.translate(px, py);
+            // Radial reading direction; flip left-pointing blades so text is
+            // never upside-down (then it reads inward instead).
+            let mut ang = blade.center_angle;
+            if ang.cos() < 0.0 {
+                ang += PI;
             }
+            cr.rotate(ang);
+            if let Ok(ext) = cr.text_extents(&text) {
+                cr.move_to(-ext.width() / 2.0, ext.height() / 2.0);
+                cr.show_text(&text).unwrap_or_default();
+            }
+            cr.restore().unwrap_or_default();
         }
     }
 
@@ -740,6 +887,84 @@ mod tests {
         // Invalid hex never breaks drawing.
         let gray = f64::from(0x80) / 255.0;
         assert_eq!(rgba("bogus", 2.0), (gray, gray, gray, 1.0));
+    }
+
+    #[test]
+    fn corner_radii_follow_spec_and_clamp() {
+        // Roomy shape: full 4px inner, 10px outer.
+        let (ci, co) = corner_radii(100.0, 200.0, 0.7);
+        assert_eq!((ci, co), (4.0, 10.0));
+        // M block 0: inner arc (34*0.7) is the smallest edge.
+        let (ci, co) = corner_radii(34.0, 92.0, 0.7);
+        assert_eq!(ci, 4.0);
+        assert!((co - 0.35 * 34.0 * 0.7).abs() < 1e-9);
+        // Tiny shape: clamped to 35% of the smallest edge.
+        let (ci, co) = corner_radii(34.0, 40.0, 0.7);
+        assert!((ci - 0.35 * 6.0).abs() < 1e-9);
+        assert!((co - 0.35 * 6.0).abs() < 1e-9);
+        // Narrow span: arc length binds instead of the fixed radii.
+        let (ci, co) = corner_radii(34.0, 92.0, 0.05);
+        assert!(ci <= 0.35 * 34.0 * 0.05 + 1e-9);
+        assert!(co <= 0.35 * 34.0 * 0.05 + 1e-9);
+        assert!(ci >= 0.0 && co >= 0.0);
+    }
+
+    #[test]
+    fn centroid_sits_inside_and_matches_formula() {
+        let r = centroid_radius(34.0, 92.0);
+        let expected =
+            (2.0 / 3.0) * (92.0f64.powi(3) - 34.0f64.powi(3)) / (92.0f64.powi(2) - 34.0f64.powi(2));
+        assert!((r - expected).abs() < 1e-9);
+        assert!(r > 34.0 && r < 92.0);
+        // Degenerate input cannot go backwards.
+        assert_eq!(centroid_radius(50.0, 50.0), 50.0);
+    }
+
+    #[test]
+    fn mix_hex_lerps_and_falls_back() {
+        assert_eq!(mix_hex("#ff0000", "#0000ff", 0.0), (1.0, 0.0, 0.0));
+        assert_eq!(mix_hex("#ff0000", "#0000ff", 1.0), (0.0, 0.0, 1.0));
+        let (r, g, b) = mix_hex("#000000", "#ffffff", 0.18);
+        assert!((r - 0.18).abs() < 1e-9 && (g - 0.18).abs() < 1e-9 && (b - 0.18).abs() < 1e-9);
+        let gray = f64::from(0x80) / 255.0;
+        assert_eq!(mix_hex("bogus", "also-bogus", 0.5), (gray, gray, gray));
+    }
+
+    #[test]
+    fn draw_overlay_renders_without_panicking() {
+        use gtk4::cairo;
+        let geo = GeometryConfig::default();
+        let layout = geometry::layout(&geo, &[3, 1], (480.0, 360.0), (240.0, 180.0)).unwrap();
+        let palette = crate::theme::builtin_fallback();
+        let labels = vec![
+            vec!["T".to_string(), "B".to_string(), "O".to_string()],
+            vec!["X".to_string()],
+        ];
+        let icons = vec![vec![Some("★".to_string()), None, None], vec![None]];
+        let tags = vec![Some("daily".to_string()), None];
+        let hover_colors = vec![palette.blade_hover.clone(), palette.blade_hover.clone()];
+        let surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 480, 360).expect("image surface");
+        let cr = cairo::Context::new(&surface).expect("cairo context");
+        // Plain render: hub, blocks, icon+label, tag.
+        let spec = OverlaySpec::new(
+            (480.0, 360.0),
+            (240.0, 180.0),
+            (240.0, 180.0),
+            geo.inner_deadzone_px,
+            12.0,
+            layout.clone(),
+            palette.clone(),
+            labels,
+            icons,
+            tags,
+            hover_colors,
+        );
+        shell::draw_overlay(&cr, &spec);
+        // Hovered render: accent border + mix fill path.
+        spec.hover.set(Some((0, 1)));
+        shell::draw_overlay(&cr, &spec);
+        assert!(surface.status().is_ok());
     }
 
     #[test]

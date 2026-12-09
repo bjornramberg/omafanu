@@ -116,6 +116,10 @@ pub struct Blade {
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    /// Optional short tag drawn along the blade near the hub
+    /// (uppercased, muted, e.g. `tag: "daily"`).
+    #[serde(default)]
+    pub tag: Option<String>,
     pub blocks: Vec<Block>,
 }
 
@@ -124,6 +128,8 @@ pub struct Blade {
 #[allow(dead_code)] // staging: terminal flag wired in Gate 5
 pub struct Block {
     pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub exec: Exec,
     #[serde(default)]
     pub terminal: bool,
@@ -334,5 +340,23 @@ blades:
         let bad = "blades: []\n";
         let e = load_from_str(bad).unwrap_err();
         assert_eq!(e.path, "blades");
+    }
+
+    #[test]
+    fn tag_and_icon_are_optional_but_parsed() {
+        let src = r#"
+blades:
+  - name: "A"
+    tag: "daily"
+    blocks:
+      - {label: "x", icon: "★", exec: "true"}
+"#;
+        let cfg = load_from_str(src).expect("tag/icon config");
+        assert_eq!(cfg.blades[0].tag.as_deref(), Some("daily"));
+        assert_eq!(cfg.blades[0].blocks[0].icon.as_deref(), Some("★"));
+        // Absent stays None (existing configs keep working).
+        let plain = load_from_str(VALID).expect("valid config");
+        assert_eq!(plain.blades[0].tag, None);
+        assert_eq!(plain.blades[0].blocks[0].icon, None);
     }
 }

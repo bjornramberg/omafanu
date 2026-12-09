@@ -83,6 +83,12 @@ fn main() {
         .iter()
         .map(|b| theme::apply_blade_override(&palette, b.color.as_deref()).blade_hover)
         .collect();
+    let icons: Vec<Vec<Option<String>>> = cfg
+        .blades
+        .iter()
+        .map(|b| b.blocks.iter().map(|block| block.icon.clone()).collect())
+        .collect();
+    let tags: Vec<Option<String>> = cfg.blades.iter().map(|b| b.tag.clone()).collect();
     let font_size = ui::label_font_size(geometry::base_length(cfg.geometry.base_size));
     let spec = ui::OverlaySpec::new(
         logical,
@@ -93,6 +99,8 @@ fn main() {
         layout,
         palette,
         labels,
+        icons,
+        tags,
         hover_colors,
     );
 
