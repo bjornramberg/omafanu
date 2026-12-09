@@ -277,6 +277,10 @@ pub mod shell {
     struct State {
         hover: Cell<Option<usize>>,
         kbd: Cell<Option<usize>>,
+        /// Last known cursor position in surface coords, for the glow.
+        pointer: RefCell<(f64, f64)>,
+        /// False until the first motion event (no corner glow at open).
+        pointer_seen: Cell<bool>,
         hover_scale: RefCell<Vec<f32>>,
         open_t0: Instant,
         last_frame: RefCell<Instant>,
@@ -313,6 +317,8 @@ pub mod shell {
         let state = Rc::new(State {
             hover: Cell::new(None),
             kbd: Cell::new(None),
+            pointer: RefCell::new((0.0, 0.0)),
+            pointer_seen: Cell::new(false),
             hover_scale: RefCell::new(vec![1.0; n]),
             open_t0: Instant::now(),
             last_frame: RefCell::new(Instant::now()),
@@ -416,6 +422,7 @@ pub mod shell {
                         }
                     }
                     let sel = selected(&state);
+                    let pointer = state.pointer_seen.get().then(|| *state.pointer.borrow());
                     let items: Vec<render::SectorItem> = spec
                         .items
                         .iter()
@@ -454,6 +461,7 @@ pub mod shell {
                             scales: &scales,
                             center: spec.origin,
                             hub_radius: spec.hub_radius,
+                            pointer,
                         },
                         texts,
                     );
@@ -527,11 +535,15 @@ pub mod shell {
                         x - spec.origin.0,
                         y - spec.origin.1,
                     );
+                    *state.pointer.borrow_mut() = (x, y);
+                    if !state.pointer_seen.get() {
+                        state.pointer_seen.set(true);
+                    }
                     if state.hover.get() != hit {
                         state.hover.set(hit);
                         ensure_tick();
-                        area.queue_draw();
                     }
+                    area.queue_draw();
                 });
             }
             area.add_controller(motion);
@@ -946,6 +958,7 @@ mod tests {
                     scales: &scales,
                     center: (240.0, 180.0),
                     hub_radius: 58.0,
+                    pointer: None,
                 },
                 &texts,
             );

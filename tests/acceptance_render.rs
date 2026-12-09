@@ -82,6 +82,7 @@ fn render_fixture(n: usize, pal: &theme::UiPalette, sel: Option<usize>) -> cairo
             scales: &scales,
             center: (320.0, 320.0),
             hub_radius: geometry::hub_radius(layout.r_inner, 28.0),
+            pointer: None,
         },
         &texts,
     );

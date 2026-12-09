@@ -41,6 +41,9 @@ pub struct MenuDraw<'a> {
     pub scales: &'a [f32],
     pub center: (f64, f64),
     pub hub_radius: f64,
+    /// Cursor position in surface coords for the soft pointer glow.
+    /// `None` disables it (e.g. before the first motion event).
+    pub pointer: Option<(f64, f64)>,
 }
 
 /// Cached pango layouts for the fixed per-item strings, built once per
@@ -233,18 +236,17 @@ pub fn draw_menu(cr: &cairo::Context, spec: &MenuDraw, texts: &TextCache) {
             a1 - ai,
             c,
         );
-        if hovered {
-            let (r, g, b, _) = rgba(item.accent, 1.0);
-            cr.set_source_rgba(r, g, b, a);
-        } else {
-            let (r, g, b, _) = rgba(&pal.bg, 1.0);
-            cr.set_source_rgba(r, g, b, 0.8 * a);
-        }
+        // Base fill for every sector; hover adds an accent wash on top.
+        let (r, g, b, _) = rgba(&pal.bg, 1.0);
+        cr.set_source_rgba(r, g, b, 0.8 * a);
         let _ = cr.fill_preserve();
         if hovered {
+            // Soft hover: accent wash plus a 1.5px accent outline.
             let (ar, ag, ab, _) = rgba(item.accent, 1.0);
+            cr.set_source_rgba(ar, ag, ab, 0.25 * a);
+            let _ = cr.fill_preserve();
             cr.set_source_rgba(ar, ag, ab, a);
-            cr.set_line_width(2.0);
+            cr.set_line_width(1.5);
             let _ = cr.stroke();
         } else {
             let (lr, lg, lb, _) = rgba(&pal.fg, 1.0);
@@ -343,6 +345,18 @@ pub fn draw_menu(cr: &cairo::Context, spec: &MenuDraw, texts: &TextCache) {
             );
         }
         cr.restore().unwrap_or_default();
+    }
+
+    // Soft pointer glow: accent halo following the cursor.
+    if let Some((px, py)) = spec.pointer {
+        let (gr, gg, gb, _) = rgba(&pal.accent, 1.0);
+        let glow = cairo::RadialGradient::new(px, py, 0.0, px, py, 90.0);
+        glow.add_color_stop_rgba(0.0, gr, gg, gb, 0.14 * a);
+        glow.add_color_stop_rgba(1.0, gr, gg, gb, 0.0);
+        let _ = cr.set_source(&glow);
+        cr.new_path();
+        cr.arc(px, py, 90.0, 0.0, 2.0 * std::f64::consts::PI);
+        let _ = cr.fill();
     }
 
     // Hub: filled circle + 1px stroke; title + sub, ellipsized to hub width.
@@ -471,6 +485,7 @@ mod tests {
                 scales: &scales,
                 center: (240.0, 180.0),
                 hub_radius: 58.0,
+                pointer: None,
             },
             &texts,
         );
@@ -500,13 +515,89 @@ mod tests {
     }
 
     #[test]
-    fn hover_paints_full_accent() {
-        let mut surface = draw_n3(Some(0), 1.0);
-        let (r, g, b, a) = sample(&mut surface, 307, 63);
-        // accent #2f6feb, opaque.
-        assert!((r as i16 - 0x2f).abs() <= 2, "r={r}");
-        assert!((g as i16 - 0x6f).abs() <= 2, "g={g}");
-        assert!((b as i16 - 0xeb).abs() <= 2, "b={b}");
-        assert_eq!(a, 255);
+    fn hover_tints_toward_accent() {
+        let mut plain = draw_n3(None, 1.0);
+        let base = sample(&mut plain, 307, 63);
+        let mut hovered = draw_n3(Some(0), 1.0);
+        let hov = sample(&mut hovered, 307, 63);
+        // Accent wash moves the pixel toward the accent (#2f6feb) without
+        // going fully opaque; unhovered sectors stay identical.
+        assert_ne!(base, hov);
+        assert!(
+            hov.0 > base.0,
+            "r should rise toward accent: {base:?} -> {hov:?}"
+        );
+        assert!(
+            hov.2 > base.2,
+            "b should rise toward accent: {base:?} -> {hov:?}"
+        );
+        // Wash composites over the 0.8 base: 1-(1-0.8)*(1-0.25) = 0.85.
+        assert!((hov.3 as i16 - 217).abs() <= 2, "wash alpha ~0.85: {hov:?}");
+    }
+
+    #[test]
+    fn pointer_glow_lights_its_spot() {
+        let geo = crate::config::GeometryConfig::default();
+        let layout = crate::geometry::layout(&geo, 3, (480.0, 360.0), (240.0, 180.0)).unwrap();
+        let pal = palette();
+        let items = [
+            SectorItem {
+                icon: None,
+                label: "A",
+                desc: "a",
+                badge: None,
+                accent: &pal.accent,
+                tag: None,
+            },
+            SectorItem {
+                icon: None,
+                label: "B",
+                desc: "b",
+                badge: None,
+                accent: &pal.accent,
+                tag: None,
+            },
+            SectorItem {
+                icon: None,
+                label: "C",
+                desc: "c",
+                badge: None,
+                accent: &pal.accent,
+                tag: None,
+            },
+        ];
+        let hub = HubLook { title: "", sub: "" };
+        let scales = [1.0f32; 3];
+        let shot = |pointer: Option<(f64, f64)>| {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 480, 360)
+                .expect("image surface");
+            {
+                let cr = cairo::Context::new(&surface).unwrap();
+                let texts = build_texts(&cr, &items);
+                draw_menu(
+                    &cr,
+                    &MenuDraw {
+                        layout: &layout,
+                        palette: &pal,
+                        items: &items,
+                        hub: &hub,
+                        sel: None,
+                        alpha: 1.0,
+                        scales: &scales,
+                        center: (240.0, 180.0),
+                        hub_radius: 58.0,
+                        pointer,
+                    },
+                    &texts,
+                );
+                assert!(surface.status().is_ok());
+            }
+            // Probe inside sector 1, away from text and borders.
+            sample(&mut surface, 330, 200)
+        };
+        let plain = shot(None);
+        let lit = shot(Some((330.0, 200.0)));
+        assert_ne!(plain, lit, "glow must change the pixel under the cursor");
+        assert!(lit.0 >= plain.0 && lit.1 >= plain.1 && lit.2 >= plain.2);
     }
 }
