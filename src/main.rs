@@ -89,13 +89,11 @@ fn main() {
         .map(|b| b.blocks.iter().map(|block| block.icon.clone()).collect())
         .collect();
     let tags: Vec<Option<String>> = cfg.blades.iter().map(|b| b.tag.clone()).collect();
-    let font_size = ui::label_font_size(geometry::base_length(cfg.geometry.base_size));
     let spec = ui::OverlaySpec::new(
         logical,
         origin,
         cursor_logical,
         cfg.geometry.inner_deadzone_px,
-        font_size,
         layout,
         palette,
         labels,

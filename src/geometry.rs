@@ -6,25 +6,6 @@
 use crate::config::{BaseSize, GeometryConfig};
 use std::f64::consts::PI;
 
-/// Target blade arc width at the reference radius, scaled from the `M`
-/// baseline of 96px by innermost-block length. Keeps perceived blade width
-/// consistent across `S/M/L/XL` instead of a constant angle.
-pub fn target_arc_px(base: BaseSize) -> f64 {
-    96.0 * base_length(base) / base_length(BaseSize::M)
-}
-
-/// Reference radius where blade width is measured: mid-radius of the second
-/// block (0-indexed segment 1), the middle of the fan for typical blades.
-/// Pure function of geometry, so every blade shares one width.
-pub fn reference_radius(geo: &GeometryConfig) -> f64 {
-    let l0 = base_length(geo.base_size);
-    let p = step_factor(geo.step_percent);
-    let r_inner = inner_radius(geo);
-    // Block k=0 spans [r_inner, r_inner+L0]; block k=1 starts after the gap.
-    let r1_start = r_inner + l0 + geo.radial_gap_px;
-    r1_start + block_length(l0, p, 1) / 2.0
-}
-
 /// Block 0 radial length `L0` per base-size preset (§5.1).
 pub fn base_length(base: BaseSize) -> f64 {
     match base {
@@ -57,13 +38,10 @@ pub fn inner_radius(geo: &GeometryConfig) -> f64 {
     geo.inner_deadzone_px + geo.radial_gap_px
 }
 
-/// Outer radius of a blade with `m` blocks (§5.3).
-pub fn blade_outer_radius(geo: &GeometryConfig, m: usize) -> f64 {
-    assert!(m >= 1, "blade must contain at least 1 block");
-    let l0 = base_length(geo.base_size);
-    let p = step_factor(geo.step_percent);
-    let lengths: f64 = (0..m).map(|k| block_length(l0, p, k)).sum();
-    inner_radius(geo) + lengths + (m - 1) as f64 * geo.radial_gap_px
+/// Angular half-width of a card corner at radius `r0`, including half the
+/// required arc gap: the exact non-overlap condition the layout loop enforces.
+pub fn corner_angle(half_w: f64, r0: f64, angular_gap_px: f64) -> f64 {
+    half_w.atan2(r0) + (angular_gap_px / 2.0) / r0
 }
 
 /// Maximum blade count from circle geometry — never hardcoded (§5.4).
@@ -74,20 +52,34 @@ pub fn max_blades(geo: &GeometryConfig) -> usize {
     ((2.0 * PI * r) / (w + g)).floor().max(1.0) as usize
 }
 
-/// Radii of one block: annular sector bounds `[r0, r1]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BlockRadii {
-    pub r0: f64,
-    pub r1: f64,
+/// Fixed card metrics (device px before scale).
+const CARD_GAP: f64 = 8.0;
+
+/// Card width (tangential) per base-size preset: 112px at `M`, scaled by
+/// innermost-block length so presets keep their relative feel.
+pub fn card_width(base: BaseSize) -> f64 {
+    112.0 * base_length(base) / base_length(BaseSize::M)
 }
 
-/// One laid-out blade: center angle, clamped span, block radii.
+/// Card height (radial) of segment `k`: `54 * (1+p)^k`, preset-independent.
+pub fn card_height(step_percent: u32, k: usize) -> f64 {
+    54.0 * (1.0 + step_factor(step_percent)).powi(k as i32)
+}
+
+/// Radii of one card: radial bounds `[r0, r1]` plus tangential half-width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardRect {
+    pub r0: f64,
+    pub r1: f64,
+    pub half_w: f64,
+}
+
+/// One laid-out blade: center angle and spoke-aligned cards.
 #[derive(Debug, Clone)]
 pub struct BladeLayout {
     pub index: usize,
     pub center_angle: f64,
-    pub span: f64,
-    pub blocks: Vec<BlockRadii>,
+    pub blocks: Vec<CardRect>,
 }
 
 /// Full fan layout for `N` blades with `m_i` blocks each.
@@ -142,40 +134,44 @@ pub fn layout(
     }
 
     let r_inner = inner_radius(geo);
-    let l0 = base_length(geo.base_size);
-    let p = step_factor(geo.step_percent);
     let start = geo.start_angle_deg.to_radians();
 
-    // Arc-capped blade width (§5.5): constant *pixel* width at the reference
-    // radius, capped by the non-overlapping slot. Centers stay equally
-    // spaced at 360°/N; hit-testing follows `span` automatically.
+    // Spoke centers stay equally spaced at 360°/N; cards are fixed-size
+    // rectangles, so the inner radius pushes out until every card corner
+    // clears its neighbors' wedge. Solved by 1px steps (a handful in
+    // practice): the exact corner-angle condition has no clean closed form.
     let slot = 2.0 * PI / n as f64;
-    let theta_slot_max = slot - geo.angular_gap_px / r_inner;
-    let theta_blade = (target_arc_px(geo.base_size) / reference_radius(geo)).min(theta_slot_max);
-    let span = theta_blade;
-    if span <= 0.0 {
-        return Err(GeometryError {
-            msg: format!("blades would overlap: got {n}, maximum is {n_max} (N_max)"),
-        });
+    let hw = card_width(geo.base_size) / 2.0;
+    let mut r_start = geo.inner_deadzone_px + CARD_GAP;
+    if n > 1 {
+        let half_slot = slot / 2.0;
+        let mut guard = 0;
+        while corner_angle(hw, r_start, geo.angular_gap_px) > half_slot && guard < 10_000 {
+            r_start += 1.0;
+            guard += 1;
+        }
     }
 
     let mut blades = Vec::with_capacity(n);
     let mut r_max = 0.0f64;
     for (i, &m) in block_counts.iter().enumerate() {
         let mut blocks = Vec::with_capacity(m);
-        let mut r = r_inner;
+        let mut r = r_start;
         for k in 0..m {
-            let len = block_length(l0, p, k);
-            blocks.push(BlockRadii { r0: r, r1: r + len });
-            r += len + geo.radial_gap_px;
+            let h = card_height(geo.step_percent, k);
+            blocks.push(CardRect {
+                r0: r,
+                r1: r + h,
+                half_w: hw,
+            });
+            r += h + CARD_GAP;
         }
-        // r overshoots by one gap; outer edge is the last block's r1.
+        // r overshoots by one gap; outer edge is the last card's r1.
         let outer = blocks[m - 1].r1;
         r_max = r_max.max(outer);
         blades.push(BladeLayout {
             index: i,
             center_angle: start + slot * i as f64,
-            span,
             blocks,
         });
     }
@@ -210,31 +206,12 @@ pub fn edge_shift(monitor: (f64, f64), cursor: (f64, f64), r_max: f64) -> (f64, 
     (shift_axis(cx, w), shift_axis(cy, h))
 }
 
-/// Normalize an angle to `[0, 2π)`.
-fn norm_angle(mut a: f64) -> f64 {
-    while a < 0.0 {
-        a += 2.0 * PI;
-    }
-    while a >= 2.0 * PI {
-        a -= 2.0 * PI;
-    }
-    a
-}
-
-/// Signed angular distance in `(-π, π]`.
-fn ang_dist(a: f64, center: f64) -> f64 {
-    let d = norm_angle(a) - norm_angle(center);
-    if d > PI {
-        d - 2.0 * PI
-    } else if d <= -PI {
-        d + 2.0 * PI
-    } else {
-        d
-    }
-}
-
 /// Analytical hit-test in the fan frame (origin already shifted).
 /// Returns `(blade_index, block_index)`, or `None` for hub/gap/empty.
+///
+/// Cards are tested in local spoke coordinates: the cursor offset is rotated
+/// by `-center_angle` so the spoke lies on +x, then checked against each
+/// card's axis-aligned box (`[r0, r1]` radial, `±half_w` tangential).
 pub fn hit_test(layout: &FanLayout, deadzone: f64, x: f64, y: f64) -> Option<(usize, usize)> {
     let r = x.hypot(y);
     if r < deadzone {
@@ -243,18 +220,15 @@ pub fn hit_test(layout: &FanLayout, deadzone: f64, x: f64, y: f64) -> Option<(us
     if r > layout.r_max {
         return None;
     }
-    let theta = y.atan2(x);
     for blade in &layout.blades {
-        if ang_dist(theta, blade.center_angle).abs() > blade.span / 2.0 {
-            continue;
-        }
-        for (k, b) in blade.blocks.iter().enumerate() {
-            if r >= b.r0 && r <= b.r1 {
+        let (s, c) = blade.center_angle.sin_cos();
+        let lx = x * c + y * s; // radial distance along the spoke
+        let ly = -x * s + y * c; // tangential offset from the spoke
+        for (k, card) in blade.blocks.iter().enumerate() {
+            if lx >= card.r0 && lx <= card.r1 && ly.abs() <= card.half_w {
                 return Some((blade.index, k));
             }
         }
-        // Inside this blade's wedge but in a radial gap.
-        return None;
     }
     None
 }
@@ -307,27 +281,78 @@ mod tests {
     }
 
     #[test]
-    fn blades_never_overlap() {
+    fn card_corners_clear_neighbor_wedges() {
+        // Push-out guarantee: for every preset/step/N, each card corner stays
+        // inside its blade's non-overlapping wedge.
         for base in [BaseSize::S, BaseSize::M, BaseSize::L, BaseSize::XL] {
             for step in [10u32, 20, 30] {
                 let g = geo(base, step);
-                let n = max_blades(&g).min(8);
-                let l = layout(&g, &vec![3; n], monitor(), center()).unwrap();
-                for i in 0..n {
-                    for j in (i + 1)..n {
-                        let a = &l.blades[i];
-                        let b = &l.blades[j];
-                        // Wedge half-spans plus the angular gap must not overlap.
-                        let gap_angle = g.angular_gap_px / l.r_inner;
-                        let d = ang_dist(a.center_angle, b.center_angle).abs();
+                let n = max_blades(&g);
+                let l = layout(&g, &vec![2; n], monitor(), center()).unwrap();
+                let half_slot = std::f64::consts::PI / n.max(2) as f64;
+                for blade in &l.blades {
+                    for card in &blade.blocks {
+                        // Binding corners are the inner ones (smallest radius).
+                        let corner_angle = card.half_w.atan2(card.r0);
+                        let margin = (g.angular_gap_px / 2.0) / card.r0;
                         assert!(
-                            d >= (a.span + b.span) / 2.0 + gap_angle - 1e-9,
-                            "{base:?}/{step} blades {i},{j} overlap"
+                            corner_angle + margin <= half_slot + 1e-9 || n == 1,
+                            "{base:?}/{step} N={n} corner overlaps"
                         );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn narrow_slots_push_cards_outward() {
+        // S/10 supports N=4; the 8px hub clearance alone would overlap, so the
+        // spoke start pushes out exactly as far as the corner condition needs.
+        let g = geo(BaseSize::S, 10);
+        assert!(max_blades(&g) >= 4);
+        let l = layout(&g, &[1; 4], monitor(), center()).unwrap();
+        let hw = card_width(BaseSize::S) / 2.0;
+        let r0 = l.blades[0].blocks[0].r0;
+        assert!(r0 > g.inner_deadzone_px + 8.0);
+        let half_slot = std::f64::consts::PI / 4.0;
+        assert!(corner_angle(hw, r0, g.angular_gap_px) <= half_slot + 1e-9);
+        // Tight: one pixel closer would violate the wedge.
+        assert!(corner_angle(hw, r0 - 1.0, g.angular_gap_px) > half_slot);
+        // Wide-open N=1 keeps hub clearance.
+        let solo = layout(&g, &[1], monitor(), center()).unwrap();
+        assert!((solo.blades[0].blocks[0].r0 - (g.inner_deadzone_px + 8.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hit_test_uses_card_boxes() {
+        // M/20 single blade points straight up; card 0 spans r 36..90.
+        let g = geo(BaseSize::M, 20);
+        let l = layout(&g, &[2], monitor(), center()).unwrap();
+        let to_global = |lx: f64, ly: f64| (ly, -lx); // rotate spoke frame by -90 deg
+                                                      // Inside the box (tangential edge counts).
+        let (x, y) = to_global(60.0, 55.9);
+        assert_eq!(hit_test(&l, g.inner_deadzone_px, x, y), Some((0, 0)));
+        // Past the tangential edge: nothing.
+        let (x, y) = to_global(60.0, 56.1);
+        assert_eq!(hit_test(&l, g.inner_deadzone_px, x, y), None);
+        // Past the outer edge: nothing.
+        let (x, y) = to_global(91.0, 0.0);
+        assert_eq!(hit_test(&l, g.inner_deadzone_px, x, y), None);
+        // In the radial gap between cards: nothing.
+        let gap = (l.blades[0].blocks[0].r1 + l.blades[0].blocks[1].r0) / 2.0;
+        let (x, y) = to_global(gap, 0.0);
+        assert_eq!(hit_test(&l, g.inner_deadzone_px, x, y), None);
+    }
+
+    #[test]
+    fn card_metrics_scale_and_grow() {
+        // Width 112px at M, scaled by preset; height 54px growing per step.
+        assert!((card_width(BaseSize::M) - 112.0).abs() < 1e-9);
+        assert!((card_width(BaseSize::S) - 112.0 * 44.0 / 58.0).abs() < 1e-9);
+        assert!((card_height(20, 0) - 54.0).abs() < 1e-9);
+        assert!((card_height(20, 1) - 54.0 * 1.2).abs() < 1e-9);
+        assert!((card_height(30, 2) - 54.0 * 1.3 * 1.3).abs() < 1e-6);
     }
 
     #[test]
@@ -341,9 +366,15 @@ mod tests {
             .collect();
         assert!(out[1] > out[2] && out[2] > out[0]);
         assert!((l.r_max - out[1]).abs() < 1e-9);
-        // Outer radius matches the closed form R(m).
-        assert!((out[0] - blade_outer_radius(&g, 1)).abs() < 1e-9);
-        assert!((out[1] - blade_outer_radius(&g, 3)).abs() < 1e-9);
+        // Every blade starts at the same spoke radius; heights grow per step.
+        let r0 = l.blades[0].blocks[0].r0;
+        for blade in &l.blades {
+            assert!((blade.blocks[0].r0 - r0).abs() < 1e-9);
+        }
+        let tall = &l.blades[1].blocks;
+        assert!((tall[1].r1 - tall[1].r0 - card_height(20, 1)).abs() < 1e-9);
+        // Radial gap separates consecutive cards.
+        assert!((tall[1].r0 - tall[0].r1 - 8.0).abs() < 1e-9);
     }
 
     #[test]
@@ -400,54 +431,5 @@ mod tests {
         assert!((block_length(l0, 0.2, 0) - l0).abs() < 1e-9);
         assert!((block_length(l0, 0.2, 1) - l0 * 1.2).abs() < 1e-9);
         assert!((block_length(l0, 0.2, 2) - l0 * 1.44).abs() < 1e-6);
-    }
-
-    #[test]
-    fn reference_radius_is_block_1_mid() {
-        // M/20: r_inner=34, L0=58, gap=6, L1=69.6 → 34+58+6+34.8.
-        let g = geo(BaseSize::M, 20);
-        assert!((reference_radius(&g) - 132.8).abs() < 1e-9);
-    }
-
-    #[test]
-    fn target_arc_scales_with_preset() {
-        assert!((target_arc_px(BaseSize::M) - 96.0).abs() < 1e-9);
-        for base in [BaseSize::S, BaseSize::M, BaseSize::L, BaseSize::XL] {
-            let expected = 96.0 * base_length(base) / base_length(BaseSize::M);
-            assert!((target_arc_px(base) - expected).abs() < 1e-9, "{base:?}");
-        }
-    }
-
-    #[test]
-    fn blade_width_is_arc_capped() {
-        let g = geo(BaseSize::M, 20);
-        let r_ref = reference_radius(&g);
-        // Single blade: slot is huge, so the arc cap binds.
-        let l = layout(&g, &[2], monitor(), center()).unwrap();
-        let span = l.blades[0].span;
-        assert!((span * r_ref - target_arc_px(BaseSize::M)).abs() < 1e-6);
-        // ~41° for M, narrower than the old 60° readability cap.
-        assert!(span < std::f64::consts::PI / 3.0);
-    }
-
-    #[test]
-    fn narrow_slot_caps_width_instead() {
-        // At N_max the slot (minus gap) binds instead of the arc target.
-        for base in [BaseSize::S, BaseSize::M, BaseSize::L, BaseSize::XL] {
-            for step in [10u32, 20, 30] {
-                let g = geo(base, step);
-                let n = max_blades(&g);
-                let l = layout(&g, &vec![1; n], monitor(), center()).unwrap();
-                let slot_max =
-                    2.0 * std::f64::consts::PI / n as f64 - g.angular_gap_px / inner_radius(&g);
-                for b in &l.blades {
-                    assert!(b.span <= slot_max + 1e-9, "{base:?}/{step}");
-                    assert!(
-                        b.span <= target_arc_px(base) / reference_radius(&g) + 1e-9,
-                        "{base:?}/{step}"
-                    );
-                }
-            }
-        }
     }
 }
