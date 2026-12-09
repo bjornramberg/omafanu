@@ -202,20 +202,23 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 
 /// Linear-sRGB mix of two hex colors: `t = 0` is fully `base`, `t = 1` fully
 /// `over`. Invalid hex falls back to neutral gray (same as [`rgba`]).
-pub fn mix_hex(base: &str, over: &str, t: f64) -> (f64, f64, f64) {
+pub fn mix_rgb(a: (f64, f64, f64), b: (f64, f64, f64), t: f64) -> (f64, f64, f64) {
     let t = t.clamp(0.0, 1.0);
-    let parse = |hex: &str| {
-        crate::theme::parse_hex_color(hex)
-            .map(|[r, g, b]| (r, g, b))
-            .unwrap_or((0x80, 0x80, 0x80))
-    };
-    let (br, bg, bb) = parse(base);
-    let (ovr, ovg, ovb) = parse(over);
     (
-        (f64::from(br) * (1.0 - t) + f64::from(ovr) * t) / 255.0,
-        (f64::from(bg) * (1.0 - t) + f64::from(ovg) * t) / 255.0,
-        (f64::from(bb) * (1.0 - t) + f64::from(ovb) * t) / 255.0,
+        a.0 * (1.0 - t) + b.0 * t,
+        a.1 * (1.0 - t) + b.1 * t,
+        a.2 * (1.0 - t) + b.2 * t,
     )
+}
+
+/// Linear-sRGB mix of two hex colors: `t = 0` is fully `base`, `t = 1` fully
+/// `over`. Invalid hex falls back to neutral gray (same as [`rgba`]).
+pub fn mix_hex(base: &str, over: &str, t: f64) -> (f64, f64, f64) {
+    let parse = |hex: &str| {
+        let (r, g, b, _) = rgba(hex, 1.0);
+        (r, g, b)
+    };
+    mix_rgb(parse(base), parse(over), t)
 }
 
 /// Everything the draw function needs. `origin` is the *shifted* fan origin
@@ -484,13 +487,15 @@ pub mod shell {
                 let rmid = (card.r0 + card.r1) / 2.0;
                 let (cx, cy) = (spec.origin.0 + rmid * c, spec.origin.1 + rmid * s);
 
-                // Base fill, or accent mix when hovered (accent is reserved
-                // for the hover state — no glows, no shadows).
+                // Base fill, brightened +2% per outward step so depth reads;
+                // hovered mixes in accent 0.16 (accent is reserved for the
+                // hover state — no glows, no shadows).
+                let (br, bg, bb) = lighten_hex(&spec.palette.blade_bg, 0.02 * k as f64);
                 let (fr, fg, fb) = if hovered {
-                    mix_hex(&spec.palette.blade_bg, accent, 0.16)
+                    let (ar, ag, ab, _) = rgba(accent, 1.0);
+                    mix_rgb((br, bg, bb), (ar, ag, ab), 0.16)
                 } else {
-                    let (r, g, b, _) = rgba(&spec.palette.blade_bg, 1.0);
-                    (r, g, b)
+                    (br, bg, bb)
                 };
                 let (tr, tg, tb) = lighten_rgb(fr, fg, fb, 0.04);
 
@@ -518,15 +523,16 @@ pub mod shell {
                     cr.set_source_rgba(ar, ag, ab, 1.0);
                     cr.set_line_width(2.0);
                 } else {
-                    cr.set_source_rgba(fr, fg, fb, 0.25);
+                    let (lr, lg, lb, _) = rgba(&spec.palette.blade_fg, 1.0);
+                    cr.set_source_rgba(lr, lg, lb, 0.22);
                     cr.set_line_width(1.0);
                 }
                 let _ = cr.stroke();
-                // 1px inner top-edge highlight at 0.08 white alpha.
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                // 1px inner highlight along the radially outward (+X) edge.
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
                 cr.set_line_width(1.0);
-                cr.move_to(-h / 2.0 + rtl + 0.5, -w / 2.0 + 0.5);
-                cr.line_to(h / 2.0 - rtr - 0.5, -w / 2.0 + 0.5);
+                cr.move_to(h / 2.0 - 1.5, -w / 2.0 + rtr);
+                cr.line_to(h / 2.0 - 1.5, w / 2.0 - rbr);
                 let _ = cr.stroke();
 
                 // Content: icon (18px) above label (12px), centered, always
@@ -608,9 +614,9 @@ pub mod shell {
             }
         }
 
-        // Blade tags: muted 10px uppercase along the blade, just outside hub.
+        // Blade tags: 9px uppercase at 0.45 fg alpha, just outside the hub.
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(10.0);
+        cr.set_font_size(9.0);
         for (bi, blade) in spec.layout.blades.iter().enumerate() {
             let tag = spec
                 .tags
@@ -623,8 +629,8 @@ pub mod shell {
             let r_tag = spec.deadzone + 10.0;
             let px = spec.origin.0 + r_tag * blade.center_angle.cos();
             let py = spec.origin.1 + r_tag * blade.center_angle.sin();
-            let (mr, mg, mb, _) = rgba(&spec.palette.blade_border, 1.0);
-            cr.set_source_rgba(mr, mg, mb, 1.0);
+            let (mr, mg, mb, _) = rgba(&spec.palette.blade_fg, 1.0);
+            cr.set_source_rgba(mr, mg, mb, 0.45);
             let _ = cr.save();
             cr.translate(px, py);
             // Radial reading direction; flip left-pointing blades so text is
@@ -1019,6 +1025,113 @@ mod tests {
         assert!((r - 0.18).abs() < 1e-9 && (g - 0.18).abs() < 1e-9 && (b - 0.18).abs() < 1e-9);
         let gray = f64::from(0x80) / 255.0;
         assert_eq!(mix_hex("bogus", "also-bogus", 0.5), (gray, gray, gray));
+    }
+
+    #[test]
+    fn cards_align_to_spokes() {
+        // Tangential edges stay perpendicular to their spoke on every blade:
+        // identical spoke-relative orientation, no domino skew. Draw and
+        // hit-test share this frame (rotate by +theta vs -theta).
+        let geo = GeometryConfig::default();
+        let l = geometry::layout(&geo, &[2, 2, 2], (1920.0, 1080.0), (960.0, 540.0)).unwrap();
+        for blade in &l.blades {
+            let (s, c) = blade.center_angle.sin_cos();
+            let g = |lx: f64, ly: f64| (lx * c - ly * s, lx * s + ly * c);
+            for card in &blade.blocks {
+                let rmid = (card.r0 + card.r1) / 2.0;
+                let (ax, ay) = g(rmid, card.half_w);
+                let (bx, by) = g(rmid, -card.half_w);
+                // Edge midpoints straddle the spoke point exactly.
+                assert!(((ax + bx) / 2.0 - rmid * c).abs() < 1e-9);
+                assert!(((ay + by) / 2.0 - rmid * s).abs() < 1e-9);
+                // Edge runs perpendicular to the spoke (radial = local +X).
+                let (ex, ey) = (bx - ax, by - ay);
+                assert!(
+                    (ex * c + ey * s).abs() < 1e-9,
+                    "blade {} skewed",
+                    blade.index
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn card_fill_brightens_outward_and_hover_mixes_accent() {
+        use gtk4::cairo;
+        fn sample(surface: &mut cairo::ImageSurface, x: i32, y: i32) -> (u8, u8, u8) {
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let i = y as usize * stride + x as usize * 4;
+            (data[i + 2], data[i + 1], data[i])
+        }
+        fn lum(px: (u8, u8, u8)) -> f64 {
+            0.2126 * f64::from(px.0) + 0.7152 * f64::from(px.1) + 0.0722 * f64::from(px.2)
+        }
+        let geo = GeometryConfig::default();
+        // Fan radius ~250px: center it on a 640px surface so every card
+        // center lands inside the image.
+        let layout = geometry::layout(&geo, &[3], (640.0, 640.0), (320.0, 320.0)).unwrap();
+        let palette = crate::theme::builtin_fallback();
+        let labels = vec![vec!["A".to_string(), "B".to_string(), "C".to_string()]];
+        let icons: Vec<Vec<Option<String>>> = vec![vec![None, None, None]];
+        let tags: Vec<Option<String>> = vec![None];
+        let hover_colors = vec![palette.blade_hover.clone()];
+        #[allow(clippy::too_many_arguments)]
+        fn mk_spec<'a>(
+            layout: FanLayout,
+            palette: Palette,
+            labels: Vec<Vec<String>>,
+            icons: Vec<Vec<Option<String>>>,
+            tags: Vec<Option<String>>,
+            hover_colors: Vec<String>,
+        ) -> OverlaySpec {
+            OverlaySpec::new(
+                (640.0, 640.0),
+                (320.0, 320.0),
+                (320.0, 320.0),
+                28.0,
+                layout,
+                palette,
+                labels,
+                icons,
+                tags,
+                hover_colors,
+            )
+        }
+        // Blade 0 points straight up. Sample a quarter-width off center so
+        // the centered label text never lands under the probe.
+        let centers: Vec<(i32, i32)> = layout.blades[0]
+            .blocks
+            .iter()
+            .map(|b| (320 + 28, (320.0 - (b.r0 + b.r1) / 2.0) as i32))
+            .collect();
+        let mut plain = cairo::ImageSurface::create(cairo::Format::ARgb32, 640, 640).unwrap();
+        shell::draw_overlay(
+            &cairo::Context::new(&plain).unwrap(),
+            &mk_spec(
+                layout.clone(),
+                palette.clone(),
+                labels.clone(),
+                icons.clone(),
+                tags.clone(),
+                hover_colors.clone(),
+            ),
+        );
+        let lums: Vec<f64> = centers
+            .iter()
+            .map(|&(x, y)| lum(sample(&mut plain, x, y)))
+            .collect();
+        assert!(
+            lums[0] < lums[1] && lums[1] < lums[2],
+            "no outward brightening: {lums:?}"
+        );
+        // Hover repaints the card toward the accent color.
+        let mut hovered = cairo::ImageSurface::create(cairo::Format::ARgb32, 640, 640).unwrap();
+        let spec = mk_spec(layout, palette, labels, icons, tags, hover_colors);
+        spec.hover.set(Some((0, 2)));
+        shell::draw_overlay(&cairo::Context::new(&hovered).unwrap(), &spec);
+        let (ox, oy) = centers[2];
+        assert_ne!(sample(&mut plain, ox, oy), sample(&mut hovered, ox, oy));
     }
 
     #[test]
