@@ -18,9 +18,8 @@
 
 use crate::geometry::FanLayout;
 use crate::hardening::{Cursor, HardeningError, Monitor};
-use crate::theme::Palette;
-use std::cell::Cell;
-use std::time::Duration;
+use crate::theme::UiPalette;
+use std::time::{Duration, Instant};
 
 /// Namespace matching the Hyprland `layerrule` (`hypr/omafanu.conf`).
 pub const LAYER_NAMESPACE: &str = "omafanu";
@@ -95,188 +94,32 @@ pub fn pick_gdk_monitor_index(sizes: &[(f64, f64)], logical: (f64, f64)) -> Opti
         .position(|&(w, h)| (w - logical.0).abs() < 0.5 && (h - logical.1).abs() < 0.5)
 }
 
-/// Parse a `#rrggbb` color into `(r, g, b, a)` floats. Invalid hex falls back
-/// to a fully opaque neutral gray so drawing never fails on theme data.
-pub fn rgba(hex: &str, alpha: f64) -> (f64, f64, f64, f64) {
-    let (r, g, b) = crate::theme::parse_hex_color(hex)
-        .map(|[r, g, b]| (r, g, b))
-        .unwrap_or((0x80, 0x80, 0x80));
-    (
-        f64::from(r) / 255.0,
-        f64::from(g) / 255.0,
-        f64::from(b) / 255.0,
-        alpha.clamp(0.0, 1.0),
-    )
+/// One flattened menu entry: a runnable block with its display data.
+/// `blade`/`block` index back into the config for launching.
+#[derive(Debug, Clone)]
+pub struct SectorDef {
+    pub label: String,
+    pub icon: Option<String>,
+    pub desc: String,
+    pub badge: Option<String>,
+    pub accent: String,
+    pub blade: usize,
+    pub block: usize,
 }
 
-/// Font size per block-0 radial length (§5.1 text scale).
-pub fn label_font_size(block0_len: f64) -> f64 {
-    if block0_len < 50.0 {
-        10.0
-    } else if block0_len < 66.0 {
-        12.0
-    } else if block0_len < 83.0 {
-        14.0
-    } else {
-        16.0
-    }
-}
-/// Corner radius for one card: 10px normally, 16px for the outermost card's
-/// outer corners, clamped to half the smallest card edge so fillets can
-/// never swallow the shape.
-pub fn card_corner_radius(width: f64, height: f64, outer: bool) -> f64 {
-    let base: f64 = if outer { 16.0 } else { 10.0 };
-    base.min(width / 2.0).min(height / 2.0).max(0.0)
-}
-
-/// Lighten an sRGB color by `amt` (0..1) via HSL. Pure helper for the card
-/// gradient's top stop.
-pub fn lighten_rgb(r: f64, g: f64, b: f64, amt: f64) -> (f64, f64, f64) {
-    let (h, s, l) = rgb_to_hsl(r, g, b);
-    hsl_to_rgb(h, s, (l + amt).clamp(0.0, 1.0))
-}
-
-/// Lighten a hex color by `amt`; invalid hex falls back to gray.
-pub fn lighten_hex(hex: &str, amt: f64) -> (f64, f64, f64) {
-    let (r, g, b, _) = rgba(hex, 1.0);
-    lighten_rgb(r, g, b, amt)
-}
-
-fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
-    if (max - min).abs() < f64::EPSILON {
-        return (0.0, 0.0, l);
-    }
-    let d = max - min;
-    let s = if l > 0.5 {
-        d / (2.0 - max - min)
-    } else {
-        d / (max + min)
-    };
-    let h = if (max - r).abs() < f64::EPSILON {
-        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
-    } else if (max - g).abs() < f64::EPSILON {
-        ((b - r) / d + 2.0) / 6.0
-    } else {
-        ((r - g) / d + 4.0) / 6.0
-    };
-    (h, s, l)
-}
-
-fn hue_to_rgb(p: f64, q: f64, mut t: f64) -> f64 {
-    if t < 0.0 {
-        t += 1.0;
-    }
-    if t > 1.0 {
-        t -= 1.0;
-    }
-    if t < 1.0 / 6.0 {
-        p + (q - p) * 6.0 * t
-    } else if t < 0.5 {
-        q
-    } else if t < 2.0 / 3.0 {
-        p + (q - p) * (2.0 / 3.0 - t) * 6.0
-    } else {
-        p
-    }
-}
-
-fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
-    if s.abs() < f64::EPSILON {
-        return (l, l, l);
-    }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
-    let p = 2.0 * l - q;
-    (
-        hue_to_rgb(p, q, h + 1.0 / 3.0),
-        hue_to_rgb(p, q, h),
-        hue_to_rgb(p, q, h - 1.0 / 3.0),
-    )
-}
-
-/// Linear-sRGB mix of two hex colors: `t = 0` is fully `base`, `t = 1` fully
-/// `over`. Invalid hex falls back to neutral gray (same as [`rgba`]).
-pub fn mix_rgb(a: (f64, f64, f64), b: (f64, f64, f64), t: f64) -> (f64, f64, f64) {
-    let t = t.clamp(0.0, 1.0);
-    (
-        a.0 * (1.0 - t) + b.0 * t,
-        a.1 * (1.0 - t) + b.1 * t,
-        a.2 * (1.0 - t) + b.2 * t,
-    )
-}
-
-/// Linear-sRGB mix of two hex colors: `t = 0` is fully `base`, `t = 1` fully
-/// `over`. Invalid hex falls back to neutral gray (same as [`rgba`]).
-pub fn mix_hex(base: &str, over: &str, t: f64) -> (f64, f64, f64) {
-    let parse = |hex: &str| {
-        let (r, g, b, _) = rgba(hex, 1.0);
-        (r, g, b)
-    };
-    mix_rgb(parse(base), parse(over), t)
-}
-
-/// Everything the draw function needs. `origin` is the *shifted* fan origin
-/// in surface coordinates (cursor − monitor origin + layout shift);
-/// `true_cursor` is the unshifted cursor for the tether line. `hover` uses
-/// interior mutability so GTK motion/click handlers can update it through a
-/// shared reference.
-///
-/// The spec owns its model data so it can be shared `'static` into GTK
-/// closures.
+/// Everything the overlay needs. Immutable per run: the shell (`shell`)
+/// owns animation/selection state separately and passes a fresh frame to
+/// `render` on every draw.
 pub struct OverlaySpec {
     pub monitor: (f64, f64),
     pub origin: (f64, f64),
     pub true_cursor: (f64, f64),
-    pub deadzone: f64,
+    pub hub_radius: f64,
     pub layout: FanLayout,
-    pub palette: Palette,
-    pub labels: Vec<Vec<String>>,
-    /// Per-block icon glyphs (e.g. emoji or nerd-font), parallel to `labels`.
-    /// `None` draws the label alone.
-    pub icons: Vec<Vec<Option<String>>>,
-    /// Per-blade tags drawn along the blade near the hub, parallel to
-    /// `layout.blades`. `None` draws nothing.
-    pub tags: Vec<Option<String>>,
-    /// Per-blade hover color (base palette hover where the blade has no
-    /// `color` override), parallel to `layout.blades`.
-    pub hover_colors: Vec<String>,
-    pub hover: Cell<Option<(usize, usize)>>,
-}
-
-impl OverlaySpec {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        monitor: (f64, f64),
-        origin: (f64, f64),
-        true_cursor: (f64, f64),
-        deadzone: f64,
-        layout: FanLayout,
-        palette: Palette,
-        labels: Vec<Vec<String>>,
-        icons: Vec<Vec<Option<String>>>,
-        tags: Vec<Option<String>>,
-        hover_colors: Vec<String>,
-    ) -> Self {
-        Self {
-            monitor,
-            origin,
-            true_cursor,
-            deadzone,
-            layout,
-            palette,
-            labels,
-            icons,
-            tags,
-            hover_colors,
-            hover: Cell::new(None),
-        }
-    }
+    pub palette: UiPalette,
+    pub items: Vec<SectorDef>,
+    pub reduced_motion: bool,
+    pub hold_release: bool,
 }
 
 /// Outcome of one overlay run: what the user picked.
@@ -339,12 +182,16 @@ pub fn run_hyprctl(args: &[&str]) -> Result<String, HardeningError> {
 /// Fetch monitors + cursor from the compositor. Trims Hyprland's stray
 /// leading/trailing whitespace before the defensive parse (§8). Scales and
 /// transforms are aligned with monitor order, defaulting to `(1.0, 0)`.
-pub fn fetch_compositor_state() -> Result<(Vec<CompositorMonitor>, Cursor), HardeningError> {
+/// Also returns the focused monitor index (`focused: true` in Hyprland IPC),
+/// or `None` when the compositor names none.
+pub fn fetch_compositor_state(
+) -> Result<(Vec<CompositorMonitor>, Cursor, Option<usize>), HardeningError> {
     use crate::hardening::{parse_cursor, parse_monitors};
     let monitors_raw = run_hyprctl(&["monitors", "-j"])?;
     let cursor_raw = run_hyprctl(&["cursorpos", "-j"])?;
     let parsed = parse_monitors(monitors_raw.trim())?;
     let scales = parse_monitor_scales(&monitors_raw);
+    let focused = focused_monitor_index(&monitors_raw);
     let monitors = parsed
         .into_iter()
         .enumerate()
@@ -358,7 +205,19 @@ pub fn fetch_compositor_state() -> Result<(Vec<CompositorMonitor>, Cursor), Hard
         })
         .collect();
     let cursor = parse_cursor(cursor_raw.trim())?;
-    Ok((monitors, cursor))
+    Ok((monitors, cursor, focused))
+}
+
+/// Index of the monitor with `focused: true` in `hyprctl monitors -j`,
+/// or `None` when absent/unparseable. Best-effort: callers fall back to the
+/// cursor monitor.
+pub fn focused_monitor_index(src: &str) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_str(src).ok()?;
+    value.as_array()?.iter().position(|m| {
+        m.get("focused")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    })
 }
 
 /// Extract per-monitor `(scale, transform)` aligned with `parse_monitors`
@@ -394,276 +253,74 @@ pub fn parse_monitor_scales(src: &str) -> Vec<(f64, u32)> {
 /// compositor.
 pub mod shell {
     use super::*;
-    use gtk4::cairo;
+    use crate::render;
+    use gtk4::glib::ControlFlow;
     use gtk4::prelude::*;
     use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-    use std::f64::consts::PI;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
-    /// Normalize a fillet sweep to increasing angle (our traversal direction).
-    fn sweep_to(start: f64, end: f64) -> (f64, f64) {
-        let mut end = end;
-        while end <= start {
-            end += 2.0 * PI;
-        }
-        (start, end)
+    /// Open animation: scale 0.9→1.0 + fade over 140ms, 15ms stagger/item.
+    const OPEN_MS: f32 = 140.0;
+    const STAGGER_MS: f32 = 15.0;
+    /// Hover swell target.
+    const HOVER_SCALE: f32 = 1.05;
+
+    fn ease_out_cubic(t: f32) -> f32 {
+        1.0 - (1.0 - t).powi(3)
     }
 
-    /// Trace a standard four-corner rounded rectangle in the card's local
-    /// frame: `x` radial (`±h/2`), `y` tangential (`±w/2`). Corner radii are
-    /// `(top-left, top-right, bottom-right, bottom-left)` where top is the
-    /// hub-side edge.
-    #[allow(clippy::too_many_arguments)]
-    fn trace_rounded_rect(
-        cr: &cairo::Context,
-        x0: f64,
-        y0: f64,
-        x1: f64,
-        y1: f64,
-        rtl: f64,
-        rtr: f64,
-        rbr: f64,
-        rbl: f64,
-    ) {
-        cr.new_path();
-        cr.move_to(x0 + rtl, y0);
-        cr.line_to(x1 - rtr, y0);
-        cr.arc(x1 - rtr, y0 + rtr, rtr, -PI / 2.0, 0.0);
-        cr.line_to(x1, y1 - rbr);
-        cr.arc(x1 - rbr, y1 - rbr, rbr, 0.0, PI / 2.0);
-        cr.line_to(x0 + rbl, y1);
-        cr.arc(x0 + rbl, y1 - rbl, rbl, PI / 2.0, PI);
-        cr.line_to(x0, y0 + rtl);
-        cr.arc(x0 + rtl, y0 + rtl, rtl, PI, 3.0 * PI / 2.0);
-        cr.close_path();
+    /// Shared mutable UI state. The overlay spec is immutable per run;
+    /// everything here changes with time and input.
+    struct State {
+        hover: Cell<Option<usize>>,
+        kbd: Cell<Option<usize>>,
+        hover_scale: RefCell<Vec<f32>>,
+        open_t0: Instant,
+        last_frame: RefCell<Instant>,
+        tick_on: Cell<bool>,
+        texts: RefCell<Option<render::TextCache>>,
+        outcome: RefCell<Option<OverlayOutcome>>,
     }
 
-    /// Draw the whole overlay: scrim, hub, tether, cards, labels, tags.
-    pub fn draw_overlay(cr: &cairo::Context, spec: &OverlaySpec) {
-        // Scrim over the full monitor so compositor blur stays legible.
-        let (r, g, b, _) = rgba(&spec.palette.scrim, 1.0);
-        cr.set_source_rgba(r, g, b, f64::from(spec.palette.scrim_alpha));
-        cr.paint().unwrap_or_default();
-
-        // Deadzone hub: 1px ring + center dot. The hub selects nothing.
-        let (fr, fg, fb, _) = rgba(&spec.palette.blade_fg, 1.0);
-        cr.set_source_rgba(fr, fg, fb, 0.30);
-        cr.set_line_width(1.0);
-        cr.new_path();
-        cr.arc(spec.origin.0, spec.origin.1, spec.deadzone, 0.0, 2.0 * PI);
-        let _ = cr.stroke();
-        cr.set_source_rgba(fr, fg, fb, 0.50);
-        cr.arc(spec.origin.0, spec.origin.1, 3.0, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-
-        // Tether from the shifted origin back to the true cursor.
-        let shift = (
-            spec.origin.0 - spec.true_cursor.0,
-            spec.origin.1 - spec.true_cursor.1,
-        );
-        if shift.0.hypot(shift.1) > 1.0 {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.45);
-            cr.set_line_width(1.5);
-            cr.move_to(spec.origin.0, spec.origin.1);
-            cr.line_to(spec.true_cursor.0, spec.true_cursor.1);
-            let _ = cr.stroke();
-            cr.arc(spec.true_cursor.0, spec.true_cursor.1, 3.0, 0.0, 2.0 * PI);
-            let _ = cr.fill();
-        }
-
-        for (bi, blade) in spec.layout.blades.iter().enumerate() {
-            let (s, c) = blade.center_angle.sin_cos();
-            let last = blade.blocks.len().saturating_sub(1);
-            for (k, card) in blade.blocks.iter().enumerate() {
-                let hovered = spec.hover.get() == Some((bi, k));
-                let accent = spec
-                    .hover_colors
-                    .get(bi)
-                    .unwrap_or(&spec.palette.blade_hover);
-                let w = card.half_w * 2.0;
-                let h = card.r1 - card.r0;
-                let rc = card_corner_radius(w, h, false);
-                let rc_outer = card_corner_radius(w, h, true);
-                // Card center in surface coords; local frame has x radial.
-                let rmid = (card.r0 + card.r1) / 2.0;
-                let (cx, cy) = (spec.origin.0 + rmid * c, spec.origin.1 + rmid * s);
-
-                // Base fill, brightened +2% per outward step so depth reads;
-                // hovered mixes in accent 0.16 (accent is reserved for the
-                // hover state — no glows, no shadows).
-                let (br, bg, bb) = lighten_hex(&spec.palette.blade_bg, 0.02 * k as f64);
-                let (fr, fg, fb) = if hovered {
-                    let (ar, ag, ab, _) = rgba(accent, 1.0);
-                    mix_rgb((br, bg, bb), (ar, ag, ab), 0.16)
-                } else {
-                    (br, bg, bb)
-                };
-                let (tr, tg, tb) = lighten_rgb(fr, fg, fb, 0.04);
-
-                let _ = cr.save();
-                cr.translate(cx, cy);
-                cr.rotate(blade.center_angle);
-                if hovered {
-                    cr.scale(1.04, 1.04);
-                }
-                // Local rect: x in [-h/2, h/2] radial, y in [-w/2, w/2].
-                // Outermost card gets 16px outer (far-from-hub) corners.
-                let (rtl, rtr, rbr, rbl) = if k == last {
-                    (rc, rc, rc_outer, rc_outer)
-                } else {
-                    (rc, rc, rc, rc)
-                };
-                let grad = cairo::LinearGradient::new(-h / 2.0, 0.0, h / 2.0, 0.0);
-                grad.add_color_stop_rgba(0.0, tr, tg, tb, 0.86);
-                grad.add_color_stop_rgba(1.0, fr, fg, fb, 0.86);
-                let _ = cr.set_source(&grad);
-                trace_rounded_rect(cr, -h / 2.0, -w / 2.0, h / 2.0, w / 2.0, rtl, rtr, rbr, rbl);
-                let _ = cr.fill_preserve();
-                if hovered {
-                    let (ar, ag, ab, _) = rgba(accent, 1.0);
-                    cr.set_source_rgba(ar, ag, ab, 1.0);
-                    cr.set_line_width(2.0);
-                } else {
-                    let (lr, lg, lb, _) = rgba(&spec.palette.blade_fg, 1.0);
-                    cr.set_source_rgba(lr, lg, lb, 0.22);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-                // 1px inner highlight along the radially outward (+X) edge.
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
-                cr.set_line_width(1.0);
-                cr.move_to(h / 2.0 - 1.5, -w / 2.0 + rtr);
-                cr.line_to(h / 2.0 - 1.5, w / 2.0 - rbr);
-                let _ = cr.stroke();
-
-                // Content: icon (18px) above label (12px), centered, always
-                // screen-horizontal via counter-rotation.
-                let label = spec
-                    .labels
-                    .get(bi)
-                    .and_then(|l| l.get(k))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if !label.trim().is_empty() {
-                    trace_rounded_rect(
-                        cr,
-                        -h / 2.0,
-                        -w / 2.0,
-                        h / 2.0,
-                        w / 2.0,
-                        rtl,
-                        rtr,
-                        rbr,
-                        rbl,
-                    );
-                    cr.clip();
-                    cr.rotate(-blade.center_angle);
-                    let icon = spec
-                        .icons
-                        .get(bi)
-                        .and_then(|row| row.get(k))
-                        .and_then(|o| o.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let (lr, lg, lb, _) = rgba(&spec.palette.blade_fg, 1.0);
-                    cr.set_source_rgba(lr, lg, lb, 1.0);
-                    match icon {
-                        Some(glyph) => {
-                            cr.select_font_face(
-                                "CaskaydiaMono Nerd Font",
-                                cairo::FontSlant::Normal,
-                                cairo::FontWeight::Normal,
-                            );
-                            cr.set_font_size(18.0);
-                            cr.select_font_face(
-                                "Sans",
-                                cairo::FontSlant::Normal,
-                                cairo::FontWeight::Normal,
-                            );
-                            cr.set_font_size(12.0);
-                            let (Ok(gier), Ok(lier)) =
-                                (cr.text_extents(glyph), cr.text_extents(label))
-                            else {
-                                continue;
-                            };
-                            let gap = 4.0;
-                            let total = gier.height() + gap + lier.height();
-                            let top = -total / 2.0;
-                            cr.move_to(-gier.width() / 2.0, top + gier.height());
-                            cr.show_text(glyph).unwrap_or_default();
-                            cr.move_to(
-                                -lier.width() / 2.0,
-                                top + gier.height() + gap + lier.height(),
-                            );
-                            cr.show_text(label).unwrap_or_default();
-                        }
-                        None => {
-                            cr.select_font_face(
-                                "Sans",
-                                cairo::FontSlant::Normal,
-                                cairo::FontWeight::Normal,
-                            );
-                            cr.set_font_size(12.0);
-                            if let Ok(ext) = cr.text_extents(label) {
-                                cr.move_to(-ext.width() / 2.0, ext.height() / 2.0);
-                                cr.show_text(label).unwrap_or_default();
-                            }
-                        }
-                    }
-                }
-                cr.restore().unwrap_or_default();
-            }
-        }
-
-        // Blade tags: 9px uppercase at 0.45 fg alpha, just outside the hub.
-        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(9.0);
-        for (bi, blade) in spec.layout.blades.iter().enumerate() {
-            let tag = spec
-                .tags
-                .get(bi)
-                .and_then(|t| t.as_deref())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-            let Some(tag) = tag else { continue };
-            let text = tag.to_uppercase();
-            let r_tag = spec.deadzone + 10.0;
-            let px = spec.origin.0 + r_tag * blade.center_angle.cos();
-            let py = spec.origin.1 + r_tag * blade.center_angle.sin();
-            let (mr, mg, mb, _) = rgba(&spec.palette.blade_fg, 1.0);
-            cr.set_source_rgba(mr, mg, mb, 0.45);
-            let _ = cr.save();
-            cr.translate(px, py);
-            // Radial reading direction; flip left-pointing blades so text is
-            // never upside-down (then it reads inward instead).
-            let mut ang = blade.center_angle;
-            if ang.cos() < 0.0 {
-                ang += PI;
-            }
-            cr.rotate(ang);
-            if let Ok(ext) = cr.text_extents(&text) {
-                cr.move_to(-ext.width() / 2.0, ext.height() / 2.0);
-                cr.show_text(&text).unwrap_or_default();
-            }
-            cr.restore().unwrap_or_default();
+    /// Effective selection: live hover wins, keyboard selection persists.
+    fn selected(state: &State) -> Option<usize> {
+        let h = state.hover.get();
+        if h.is_some() {
+            h
+        } else {
+            state.kbd.get()
         }
     }
 
-    /// Open the full-monitor overlay on the GDK monitor whose size matches the
-    /// logical monitor (or the compositor's choice when none matches) and run
-    /// until the user picks or dismisses.
+    fn finish(state: &Rc<State>, app: &gtk4::Application, outcome: OverlayOutcome) {
+        if state.outcome.borrow().is_none() {
+            *state.outcome.borrow_mut() = Some(outcome);
+            app.quit();
+        }
+    }
+
+    /// Open the full-monitor overlay and run until the user picks or dismisses.
     ///
-    /// Left-click selects via [`crate::geometry::hit_test`] in the shifted
-    /// frame, right-click / `Esc` / focus loss dismisses. The window is
-    /// destroyed before this returns so the blur fade starts immediately
-    /// (Gate 7 spawns only after return).
+    /// Left-click selects via [`crate::geometry::hit_test`] (angle only, any
+    /// distance past the hub); hub/empty click, right-click, `Esc` or focus
+    /// loss dismisses. The window is destroyed before this returns so the
+    /// blur fade starts immediately (Gate 7 spawns only after return).
     pub fn run_overlay(app_id: &str, spec: OverlaySpec) -> OverlayOutcome {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        let outcome: Rc<RefCell<Option<OverlayOutcome>>> = Rc::new(RefCell::new(None));
-        let outcome_cb = Rc::clone(&outcome);
+        let n = spec.layout.blades.len();
+        let state = Rc::new(State {
+            hover: Cell::new(None),
+            kbd: Cell::new(None),
+            hover_scale: RefCell::new(vec![1.0; n]),
+            open_t0: Instant::now(),
+            last_frame: RefCell::new(Instant::now()),
+            tick_on: Cell::new(false),
+            texts: RefCell::new(None),
+            outcome: RefCell::new(None),
+        });
         let app = gtk4::Application::new(Some(app_id), Default::default());
         let spec = Rc::new(spec);
+        let state_out = Rc::clone(&state);
 
         app.connect_activate(move |app| {
             let window = gtk4::ApplicationWindow::new(app);
@@ -698,7 +355,7 @@ pub mod shell {
                 }
             }
 
-            // Transparent window so the blurred desktop shows through the scrim.
+            // Transparent window so the compositor blur shows through.
             if let Some(display) = gtk4::gdk::Display::default() {
                 let css = gtk4::CssProvider::new();
                 css.load_from_data("window { background: transparent; }");
@@ -714,79 +371,318 @@ pub mod shell {
             area.set_vexpand(true);
             {
                 let spec = Rc::clone(&spec);
-                area.set_draw_func(move |_, cr, _, _| draw_overlay(cr, &spec));
+                let state = Rc::clone(&state);
+                area.set_draw_func(move |_, cr, _, _| {
+                    // Build pango layouts once per run from the live context.
+                    if state.texts.borrow().is_none() {
+                        let items: Vec<render::SectorItem> = spec
+                            .items
+                            .iter()
+                            .map(|it| render::SectorItem {
+                                icon: it.icon.as_deref(),
+                                label: &it.label,
+                                desc: &it.desc,
+                                badge: it.badge.as_deref(),
+                                accent: &it.accent,
+                            })
+                            .collect();
+                        state.texts.replace(Some(render::build_texts(cr, &items)));
+                    }
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(state.open_t0).as_secs_f32() * 1000.0;
+                    let alpha = if spec.reduced_motion {
+                        1.0
+                    } else {
+                        ease_out_cubic((elapsed / OPEN_MS).clamp(0.0, 1.0))
+                    };
+                    let mut scales = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let t = if spec.reduced_motion {
+                            1.0
+                        } else {
+                            ease_out_cubic(
+                                ((elapsed - i as f32 * STAGGER_MS) / OPEN_MS).clamp(0.0, 1.0),
+                            )
+                        };
+                        scales.push(0.9 + 0.1 * t);
+                    }
+                    {
+                        let hs = state.hover_scale.borrow();
+                        for (i, s) in scales.iter_mut().enumerate() {
+                            *s *= hs.get(i).copied().unwrap_or(1.0);
+                        }
+                    }
+                    let sel = selected(&state);
+                    let items: Vec<render::SectorItem> = spec
+                        .items
+                        .iter()
+                        .map(|it| render::SectorItem {
+                            icon: it.icon.as_deref(),
+                            label: &it.label,
+                            desc: &it.desc,
+                            badge: it.badge.as_deref(),
+                            accent: &it.accent,
+                        })
+                        .collect();
+                    let blank = render::HubLook { title: "", sub: "" };
+                    let hub_owned;
+                    let hub = match sel.and_then(|i| spec.items.get(i)) {
+                        Some(it) => {
+                            hub_owned = render::HubLook {
+                                title: &it.label,
+                                sub: &it.desc,
+                            };
+                            &hub_owned
+                        }
+                        None => &blank,
+                    };
+                    let texts = state.texts.borrow();
+                    let texts = texts.as_ref().expect("texts built above");
+                    render::draw_menu(
+                        cr,
+                        &render::MenuDraw {
+                            layout: &spec.layout,
+                            palette: &spec.palette,
+                            items: &items,
+                            hub,
+                            sel,
+                            alpha,
+                            scales: &scales,
+                            center: spec.origin,
+                            hub_radius: spec.hub_radius,
+                        },
+                        texts,
+                    );
+                });
             }
 
-            // Hover tracking: must match `hit_test` exactly.
+            // Frame-clock animation: interpolate hover swell, redraw while
+            // anything moves, remove the callback when idle.
+            let tick_area = area.clone();
+            let tick_state = Rc::clone(&state);
+            let tick_spec = Rc::clone(&spec);
+            let ensure_tick = Rc::new(move || {
+                if tick_state.tick_on.get() {
+                    return;
+                }
+                tick_state.tick_on.set(true);
+                let area = tick_area.clone();
+                let state = Rc::clone(&tick_state);
+                let spec = Rc::clone(&tick_spec);
+                area.add_tick_callback(move |area, _| {
+                    let now = Instant::now();
+                    let dt = now.duration_since(*state.last_frame.borrow()).as_secs_f32();
+                    *state.last_frame.borrow_mut() = now;
+                    let sel = selected(&state);
+                    let mut moving = false;
+                    {
+                        let mut hs = state.hover_scale.borrow_mut();
+                        for (i, s) in hs.iter_mut().enumerate() {
+                            let target = if sel == Some(i) { HOVER_SCALE } else { 1.0 };
+                            if spec.reduced_motion {
+                                *s = target;
+                            } else {
+                                *s += (target - *s) * (dt * 14.0).min(1.0);
+                                if (*s - target).abs() > 0.001 {
+                                    moving = true;
+                                }
+                            }
+                        }
+                    }
+                    let elapsed = now.duration_since(state.open_t0).as_secs_f32() * 1000.0;
+                    let open_ms = OPEN_MS + n as f32 * STAGGER_MS;
+                    if !spec.reduced_motion && elapsed < open_ms + 50.0 {
+                        moving = true;
+                    }
+                    area.queue_draw();
+                    if moving {
+                        ControlFlow::Continue
+                    } else {
+                        state.tick_on.set(false);
+                        ControlFlow::Break
+                    }
+                });
+            });
+            // Kick off the open animation.
+            {
+                let ensure_tick = Rc::clone(&ensure_tick);
+                ensure_tick();
+            }
+
+            // Hover tracking: angle selects at any distance past the hub.
             let motion = gtk4::EventControllerMotion::new();
             {
                 let spec = Rc::clone(&spec);
+                let state = Rc::clone(&state);
                 let area = area.clone();
+                let ensure_tick = Rc::clone(&ensure_tick);
                 motion.connect_motion(move |_, x, y| {
                     let hit = crate::geometry::hit_test(
                         &spec.layout,
-                        spec.deadzone,
+                        spec.hub_radius,
                         x - spec.origin.0,
                         y - spec.origin.1,
                     );
-                    if spec.hover.get() != hit {
-                        spec.hover.set(hit);
+                    if state.hover.get() != hit {
+                        state.hover.set(hit);
+                        ensure_tick();
                         area.queue_draw();
                     }
                 });
             }
             area.add_controller(motion);
 
-            // Left-click selects, right-click dismisses.
+            // Left-click launches; hub/empty/right-click dismisses.
             let click = gtk4::GestureClick::new();
             {
                 let spec = Rc::clone(&spec);
-                let outcome = Rc::clone(&outcome_cb);
+                let state = Rc::clone(&state);
                 let app = app.clone();
                 click.connect_pressed(move |gesture, _, x, y| {
                     if gesture.current_button() == 3 {
-                        *outcome.borrow_mut() = Some(OverlayOutcome::Dismissed);
-                        app.quit();
+                        finish(&state, &app, OverlayOutcome::Dismissed);
                         return;
                     }
-                    let picked = crate::geometry::hit_test(
-                        &spec.layout,
-                        spec.deadzone,
-                        x - spec.origin.0,
-                        y - spec.origin.1,
-                    );
-                    *outcome.borrow_mut() = Some(match picked {
-                        Some((blade, block)) => OverlayOutcome::Selected { blade, block },
-                        None => OverlayOutcome::Dismissed,
-                    });
-                    app.quit();
+                    let dx = x - spec.origin.0;
+                    let dy = y - spec.origin.1;
+                    if dx.hypot(dy) < spec.hub_radius {
+                        finish(&state, &app, OverlayOutcome::Dismissed);
+                        return;
+                    }
+                    let picked = crate::geometry::hit_test(&spec.layout, spec.hub_radius, dx, dy);
+                    match picked.and_then(|i| spec.items.get(i)) {
+                        Some(it) => finish(
+                            &state,
+                            &app,
+                            OverlayOutcome::Selected {
+                                blade: it.blade,
+                                block: it.block,
+                            },
+                        ),
+                        None => finish(&state, &app, OverlayOutcome::Dismissed),
+                    }
                 });
             }
             area.add_controller(click);
 
-            // Esc dismisses immediately.
+            // Keyboard: arrows/hjkl rotate, Enter launches, Esc closes,
+            // 1-9 launch directly. Optional hold-release on Super key-up.
             let key = gtk4::EventControllerKey::new();
             {
-                let outcome = Rc::clone(&outcome_cb);
+                let spec = Rc::clone(&spec);
+                let state = Rc::clone(&state);
                 let app = app.clone();
+                let area = area.clone();
+                let ensure_tick = Rc::clone(&ensure_tick);
                 key.connect_key_pressed(move |_, keyval, _, _| {
-                    if keyval == gtk4::gdk::Key::Escape {
-                        *outcome.borrow_mut() = Some(OverlayOutcome::Dismissed);
-                        app.quit();
-                        return true.into();
+                    use gtk4::gdk::Key;
+                    let n_items = spec.items.len();
+                    let step = |state: &Rc<State>, dir: isize| {
+                        let count = n_items as isize;
+                        if count == 0 {
+                            return;
+                        }
+                        let cur = selected(state).map(|i| i as isize).unwrap_or(if dir > 0 {
+                            -1
+                        } else {
+                            0
+                        });
+                        let next = (cur + dir).rem_euclid(count) as usize;
+                        state.kbd.set(Some(next));
+                        state.hover.set(None);
+                        ensure_tick();
+                        area.queue_draw();
+                    };
+                    match keyval {
+                        Key::Escape => {
+                            finish(&state, &app, OverlayOutcome::Dismissed);
+                            true.into()
+                        }
+                        Key::Return | Key::KP_Enter => {
+                            match selected(&state).and_then(|i| spec.items.get(i)) {
+                                Some(it) => finish(
+                                    &state,
+                                    &app,
+                                    OverlayOutcome::Selected {
+                                        blade: it.blade,
+                                        block: it.block,
+                                    },
+                                ),
+                                None => finish(&state, &app, OverlayOutcome::Dismissed),
+                            }
+                            true.into()
+                        }
+                        Key::Left | Key::h => {
+                            step(&state, -1);
+                            true.into()
+                        }
+                        Key::Right | Key::l => {
+                            step(&state, 1);
+                            true.into()
+                        }
+                        Key::Up | Key::k => {
+                            step(&state, -1);
+                            true.into()
+                        }
+                        Key::Down | Key::j => {
+                            step(&state, 1);
+                            true.into()
+                        }
+                        _ => {
+                            if let Some(d) = keyval.to_unicode().and_then(|c| c.to_digit(10)) {
+                                if (1..=9).contains(&d) {
+                                    let idx = d as usize - 1;
+                                    match spec.items.get(idx) {
+                                        Some(it) => finish(
+                                            &state,
+                                            &app,
+                                            OverlayOutcome::Selected {
+                                                blade: it.blade,
+                                                block: it.block,
+                                            },
+                                        ),
+                                        None => finish(&state, &app, OverlayOutcome::Dismissed),
+                                    }
+                                    return true.into();
+                                }
+                            }
+                            false.into()
+                        }
                     }
-                    false.into()
                 });
             }
             window.add_controller(key);
 
+            let key_up = gtk4::EventControllerKey::new();
+            {
+                let state = Rc::clone(&state);
+                let app = app.clone();
+                let spec = Rc::clone(&spec);
+                key_up.connect_key_released(move |_, keyval, _, _| {
+                    use gtk4::gdk::Key;
+                    if spec.hold_release && (keyval == Key::Super_L || keyval == Key::Super_R) {
+                        if let Some(i) = selected(&state).and_then(|i| spec.items.get(i)) {
+                            finish(
+                                &state,
+                                &app,
+                                OverlayOutcome::Selected {
+                                    blade: i.blade,
+                                    block: i.block,
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            window.add_controller(key_up);
+
             // Focus loss dismisses (click on another workspace, etc.).
             {
-                let outcome = Rc::clone(&outcome_cb);
+                let state = Rc::clone(&state);
                 let app = app.clone();
                 window.connect_is_active_notify(move |window| {
-                    if !window.is_active() && outcome.borrow().is_none() {
-                        *outcome.borrow_mut() = Some(OverlayOutcome::Dismissed);
+                    if !window.is_active() && state.outcome.borrow().is_none() {
+                        *state.outcome.borrow_mut() = Some(OverlayOutcome::Dismissed);
                         app.quit();
                     }
                 });
@@ -797,7 +693,7 @@ pub mod shell {
         });
 
         app.run_with_args::<&str>(&[]);
-        let result = (*outcome.borrow()).unwrap_or(OverlayOutcome::Dismissed);
+        let result = (*state_out.outcome.borrow()).unwrap_or(OverlayOutcome::Dismissed);
         result
     }
 }
@@ -850,6 +746,7 @@ mod tests {
     use super::*;
     use crate::config::GeometryConfig;
     use crate::geometry;
+    use crate::render;
 
     fn monitors() -> Vec<Monitor> {
         vec![
@@ -980,232 +877,129 @@ mod tests {
     }
 
     #[test]
-    fn rgba_parses_and_falls_back() {
-        assert_eq!(rgba("#ff0000", 1.0), (1.0, 0.0, 0.0, 1.0));
-        let (r, g, b, a) = rgba("#ffffff", 0.5);
-        assert!((r - 1.0).abs() < 1e-9 && (a - 0.5).abs() < 1e-9);
-        assert!((g - 1.0).abs() < 1e-9 && (b - 1.0).abs() < 1e-9);
-        // Invalid hex never breaks drawing.
-        let gray = f64::from(0x80) / 255.0;
-        assert_eq!(rgba("bogus", 2.0), (gray, gray, gray, 1.0));
-    }
-
-    #[test]
-    fn card_corner_radius_clamps() {
-        // Roomy card: full radii.
-        assert_eq!(card_corner_radius(112.0, 54.0, false), 10.0);
-        assert_eq!(card_corner_radius(112.0, 54.0, true), 16.0);
-        // Tiny card: clamped to half the smallest edge.
-        assert_eq!(card_corner_radius(12.0, 40.0, false), 6.0);
-        assert_eq!(card_corner_radius(12.0, 40.0, true), 6.0);
-        assert!(card_corner_radius(0.0, 0.0, false) >= 0.0);
-    }
-
-    #[test]
-    fn lighten_moves_toward_white() {
-        assert_eq!(lighten_hex("#000000", 0.04), (0.04, 0.04, 0.04));
-        assert_eq!(lighten_hex("#ffffff", 0.04), (1.0, 1.0, 1.0));
-        // Mid gray gains exactly the amount on every channel.
-        let (r, g, b) = lighten_hex("#808080", 0.1);
-        assert!((r - g).abs() < 1e-12 && (g - b).abs() < 1e-12);
-        assert!(r > 0.5 && r < 0.62);
-        // Invalid hex falls back instead of panicking.
-        let gray = f64::from(0x80) / 255.0;
+    fn focused_monitor_index_reads_hyprland_flag() {
         assert_eq!(
-            lighten_hex("bogus", 0.04),
-            lighten_rgb(gray, gray, gray, 0.04)
-        );
-    }
-
-    #[test]
-    fn mix_hex_lerps_and_falls_back() {
-        assert_eq!(mix_hex("#ff0000", "#0000ff", 0.0), (1.0, 0.0, 0.0));
-        assert_eq!(mix_hex("#ff0000", "#0000ff", 1.0), (0.0, 0.0, 1.0));
-        let (r, g, b) = mix_hex("#000000", "#ffffff", 0.18);
-        assert!((r - 0.18).abs() < 1e-9 && (g - 0.18).abs() < 1e-9 && (b - 0.18).abs() < 1e-9);
-        let gray = f64::from(0x80) / 255.0;
-        assert_eq!(mix_hex("bogus", "also-bogus", 0.5), (gray, gray, gray));
-    }
-
-    #[test]
-    fn cards_align_to_spokes() {
-        // Tangential edges stay perpendicular to their spoke on every blade:
-        // identical spoke-relative orientation, no domino skew. Draw and
-        // hit-test share this frame (rotate by +theta vs -theta).
-        let geo = GeometryConfig::default();
-        let l = geometry::layout(&geo, &[2, 2, 2], (1920.0, 1080.0), (960.0, 540.0)).unwrap();
-        for blade in &l.blades {
-            let (s, c) = blade.center_angle.sin_cos();
-            let g = |lx: f64, ly: f64| (lx * c - ly * s, lx * s + ly * c);
-            for card in &blade.blocks {
-                let rmid = (card.r0 + card.r1) / 2.0;
-                let (ax, ay) = g(rmid, card.half_w);
-                let (bx, by) = g(rmid, -card.half_w);
-                // Edge midpoints straddle the spoke point exactly.
-                assert!(((ax + bx) / 2.0 - rmid * c).abs() < 1e-9);
-                assert!(((ay + by) / 2.0 - rmid * s).abs() < 1e-9);
-                // Edge runs perpendicular to the spoke (radial = local +X).
-                let (ex, ey) = (bx - ax, by - ay);
-                assert!(
-                    (ex * c + ey * s).abs() < 1e-9,
-                    "blade {} skewed",
-                    blade.index
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn card_fill_brightens_outward_and_hover_mixes_accent() {
-        use gtk4::cairo;
-        fn sample(surface: &mut cairo::ImageSurface, x: i32, y: i32) -> (u8, u8, u8) {
-            let stride = surface.stride() as usize;
-            let data = surface.data().unwrap();
-            let i = y as usize * stride + x as usize * 4;
-            (data[i + 2], data[i + 1], data[i])
-        }
-        fn lum(px: (u8, u8, u8)) -> f64 {
-            0.2126 * f64::from(px.0) + 0.7152 * f64::from(px.1) + 0.0722 * f64::from(px.2)
-        }
-        let geo = GeometryConfig::default();
-        // Fan radius ~250px: center it on a 640px surface so every card
-        // center lands inside the image.
-        let layout = geometry::layout(&geo, &[3], (640.0, 640.0), (320.0, 320.0)).unwrap();
-        let palette = crate::theme::builtin_fallback();
-        let labels = vec![vec!["A".to_string(), "B".to_string(), "C".to_string()]];
-        let icons: Vec<Vec<Option<String>>> = vec![vec![None, None, None]];
-        let tags: Vec<Option<String>> = vec![None];
-        let hover_colors = vec![palette.blade_hover.clone()];
-        #[allow(clippy::too_many_arguments)]
-        fn mk_spec(
-            layout: FanLayout,
-            palette: Palette,
-            labels: Vec<Vec<String>>,
-            icons: Vec<Vec<Option<String>>>,
-            tags: Vec<Option<String>>,
-            hover_colors: Vec<String>,
-        ) -> OverlaySpec {
-            OverlaySpec::new(
-                (640.0, 640.0),
-                (320.0, 320.0),
-                (320.0, 320.0),
-                28.0,
-                layout,
-                palette,
-                labels,
-                icons,
-                tags,
-                hover_colors,
-            )
-        }
-        // Blade 0 points straight up. Sample a quarter-width off center so
-        // the centered label text never lands under the probe.
-        let centers: Vec<(i32, i32)> = layout.blades[0]
-            .blocks
-            .iter()
-            .map(|b| (320 + 28, (320.0 - (b.r0 + b.r1) / 2.0) as i32))
-            .collect();
-        let mut plain = cairo::ImageSurface::create(cairo::Format::ARgb32, 640, 640).unwrap();
-        shell::draw_overlay(
-            &cairo::Context::new(&plain).unwrap(),
-            &mk_spec(
-                layout.clone(),
-                palette.clone(),
-                labels.clone(),
-                icons.clone(),
-                tags.clone(),
-                hover_colors.clone(),
+            focused_monitor_index(
+                r#"[{"x":0,"y":0,"width":1920,"height":1080,"focused":false},
+                    {"x":1920,"y":0,"width":1920,"height":1080,"focused":true}]"#
             ),
+            Some(1)
         );
-        let lums: Vec<f64> = centers
-            .iter()
-            .map(|&(x, y)| lum(sample(&mut plain, x, y)))
-            .collect();
-        assert!(
-            lums[0] < lums[1] && lums[1] < lums[2],
-            "no outward brightening: {lums:?}"
-        );
-        // Hover repaints the card toward the accent color.
-        let mut hovered = cairo::ImageSurface::create(cairo::Format::ARgb32, 640, 640).unwrap();
-        let spec = mk_spec(layout, palette, labels, icons, tags, hover_colors);
-        spec.hover.set(Some((0, 2)));
-        shell::draw_overlay(&cairo::Context::new(&hovered).unwrap(), &spec);
-        let (ox, oy) = centers[2];
-        assert_ne!(sample(&mut plain, ox, oy), sample(&mut hovered, ox, oy));
+        assert_eq!(focused_monitor_index("[]"), None);
+        assert_eq!(focused_monitor_index("not json"), None);
     }
 
     #[test]
-    fn draw_overlay_renders_without_panicking() {
+    fn overlay_end_to_end_renders_without_panicking() {
         use gtk4::cairo;
         let geo = GeometryConfig::default();
-        let layout = geometry::layout(&geo, &[3, 1], (480.0, 360.0), (240.0, 180.0)).unwrap();
-        let palette = crate::theme::builtin_fallback();
-        let labels = vec![
-            vec!["T".to_string(), "B".to_string(), "O".to_string()],
-            vec!["X".to_string()],
+        let layout = geometry::layout(&geo, 3, (480.0, 360.0), (240.0, 180.0)).unwrap();
+        let palette = crate::theme::ui_palette(&crate::theme::builtin_fallback());
+        let labels = ["A".to_string(), "B".to_string(), "C".to_string()];
+        let descs = [
+            "run a".to_string(),
+            "run b".to_string(),
+            "run c".to_string(),
         ];
-        let icons = vec![vec![Some("★".to_string()), None, None], vec![None]];
-        let tags = vec![Some("daily".to_string()), None];
-        let hover_colors = vec![palette.blade_hover.clone(), palette.blade_hover.clone()];
+        let icons: Vec<Option<String>> = vec![Some("x".to_string()), None, None];
+        let badges = ["1".to_string(), "2".to_string(), "3".to_string()];
+        let accents = [
+            palette.accent.clone(),
+            palette.accent.clone(),
+            palette.accent.clone(),
+        ];
+        let items: Vec<render::SectorItem> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| render::SectorItem {
+                icon: icons[i].as_deref(),
+                label,
+                desc: &descs[i],
+                badge: Some(badges[i].as_str()),
+                accent: &accents[i],
+            })
+            .collect();
         let surface =
             cairo::ImageSurface::create(cairo::Format::ARgb32, 480, 360).expect("image surface");
         let cr = cairo::Context::new(&surface).expect("cairo context");
-        // Plain render: hub, blocks, icon+label, tag.
-        let spec = OverlaySpec::new(
-            (480.0, 360.0),
-            (240.0, 180.0),
-            (240.0, 180.0),
-            geo.inner_deadzone_px,
-            layout.clone(),
-            palette.clone(),
-            labels,
-            icons,
-            tags,
-            hover_colors,
-        );
-        shell::draw_overlay(&cr, &spec);
-        // Hovered render: accent border + mix fill path.
-        spec.hover.set(Some((0, 1)));
-        shell::draw_overlay(&cr, &spec);
+        let texts = render::build_texts(&cr, &items);
+        let hub = render::HubLook {
+            title: "A",
+            sub: "run a",
+        };
+        let scales = vec![1.0f32; 3];
+        let draw = |sel: Option<usize>, alpha: f32| {
+            render::draw_menu(
+                &cr,
+                &render::MenuDraw {
+                    layout: &layout,
+                    palette: &palette,
+                    items: &items,
+                    hub: &hub,
+                    sel,
+                    alpha,
+                    scales: &scales,
+                    center: (240.0, 180.0),
+                    hub_radius: 58.0,
+                },
+                &texts,
+            );
+        };
+        // Closed, mid-open, open + hovered: no panics, valid surface.
+        draw(None, 0.0);
+        draw(None, 0.5);
+        draw(Some(1), 1.0);
         assert!(surface.status().is_ok());
     }
 
     #[test]
     fn every_sector_center_hit_tests_to_itself() {
-        // Drawn wedges and hit-testing must agree on every edge: N=1..=N_max,
-        // short and long blades mixed.
+        // Drawn sectors and hit-testing agree at every radius: N=2..=12.
+        // Mid-span hits; gap edges and hub miss; far outside still selects.
+        use std::f64::consts::PI;
         let geo = GeometryConfig::default();
-        let n_max = geometry::max_blades(&geo);
-        for n in 1..=n_max {
-            // Vary blade lengths across the fan.
-            let counts: Vec<usize> = (0..n).map(|i| 1 + (i % 3)).collect();
-            let layout = geometry::layout(&geo, &counts, (1920.0, 1080.0), (960.0, 540.0)).unwrap();
-            for blade in &layout.blades {
-                for (k, block) in blade.blocks.iter().enumerate() {
-                    // Mid-sector point: mid angle, mid radius.
-                    let r = (block.r0 + block.r1) / 2.0;
-                    let x = r * blade.center_angle.cos();
-                    let y = r * blade.center_angle.sin();
-                    assert_eq!(
-                        geometry::hit_test(&layout, geo.inner_deadzone_px, x, y),
-                        Some((blade.index, k)),
-                        "blade {} block {k} at n={n}",
-                        blade.index
-                    );
-                    // ... and just outside the outer tip is empty.
-                    let ro = block.r1 + geo.radial_gap_px / 2.0 + 0.5;
-                    let outer_tip = blade.blocks.last().unwrap().r1;
-                    if ro > outer_tip + 1.0 {
-                        let ox = ro * blade.center_angle.cos();
-                        let oy = ro * blade.center_angle.sin();
-                        assert_eq!(
-                            geometry::hit_test(&layout, geo.inner_deadzone_px, ox, oy),
-                            None,
-                            "past tip of blade {} at n={n}",
-                            blade.index
-                        );
-                    }
-                }
+        for n in 2..=12usize {
+            let l = geometry::layout(&geo, n, (1920.0, 1080.0), (960.0, 540.0)).unwrap();
+            let slot = 2.0 * PI / n as f64;
+            let rmid = (l.r_inner + l.r_outer) / 2.0;
+            for (i, blade) in l.blades.iter().enumerate() {
+                let mid = blade.center_angle;
+                assert_eq!(
+                    geometry::hit_test(
+                        &l,
+                        geometry::hub_radius(l.r_inner, 28.0),
+                        rmid * mid.cos(),
+                        rmid * mid.sin()
+                    ),
+                    Some(i),
+                    "n={n} sector {i}"
+                );
+                // Sector centers stay exactly on the slot grid.
+                let expected = -PI / 2.0 + slot * i as f64;
+                assert!((blade.center_angle - expected).abs() < 1e-9);
+                // Far outside the outer radius still selects by angle.
+                assert_eq!(
+                    geometry::hit_test(
+                        &l,
+                        geometry::hub_radius(l.r_inner, 28.0),
+                        10000.0 * mid.cos(),
+                        10000.0 * mid.sin()
+                    ),
+                    Some(i),
+                    "n={n} far sector {i}"
+                );
+                // Gap midpoint selects nothing.
+                let edge = blade.center_angle + slot / 2.0;
+                assert_eq!(
+                    geometry::hit_test(
+                        &l,
+                        geometry::hub_radius(l.r_inner, 28.0),
+                        rmid * edge.cos(),
+                        rmid * edge.sin()
+                    ),
+                    None,
+                    "n={n} gap at sector {i}"
+                );
             }
         }
     }

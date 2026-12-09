@@ -15,7 +15,46 @@ pub struct PluginConfig {
     pub theme: ThemeConfig,
     #[serde(default)]
     pub geometry: GeometryConfig,
+    #[serde(default)]
+    pub menu: MenuConfig,
     pub blades: Vec<Blade>,
+}
+
+/// `menu:` table: behavior switches. Everything defaults off/cursor so old
+/// configs behave exactly as before.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MenuConfig {
+    /// Where the fan opens: `cursor` (default) or `monitor` center.
+    #[serde(default = "default_placement")]
+    pub placement: Placement,
+    /// Skip the open animation and hover interpolation.
+    #[serde(default)]
+    pub reduced_motion: bool,
+    /// Releasing Super launches the current selection. Off by default.
+    #[serde(default)]
+    pub hold_release: bool,
+}
+
+impl Default for MenuConfig {
+    fn default() -> Self {
+        Self {
+            placement: Placement::Cursor,
+            reduced_motion: false,
+            hold_release: false,
+        }
+    }
+}
+
+/// Menu origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    Cursor,
+    Monitor,
+}
+
+fn default_placement() -> Placement {
+    Placement::Cursor
 }
 
 /// `theme:` table. `None` = fall through to the next palette layer (§6).
@@ -130,6 +169,9 @@ pub struct Block {
     pub label: String,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Optional one-liner shown in the hub under the block's name.
+    #[serde(default)]
+    pub description: Option<String>,
     pub exec: Exec,
     #[serde(default)]
     pub terminal: bool,
@@ -340,6 +382,45 @@ blades:
         let bad = "blades: []\n";
         let e = load_from_str(bad).unwrap_err();
         assert_eq!(e.path, "blades");
+    }
+
+    #[test]
+    fn menu_and_description_default_backward_compatible() {
+        // Old configs without `menu:` or `description:` keep working.
+        let cfg = load_from_str(VALID).expect("valid config");
+        assert_eq!(cfg.menu.placement, Placement::Cursor);
+        assert!(!cfg.menu.reduced_motion);
+        assert!(!cfg.menu.hold_release);
+        assert_eq!(cfg.blades[0].blocks[0].description, None);
+    }
+
+    #[test]
+    fn menu_options_and_description_parse() {
+        let src = r#"
+menu:
+  placement: monitor
+  reduced_motion: true
+  hold_release: true
+blades:
+  - name: "A"
+    blocks:
+      - {label: "x", exec: "true", description: "does x"}
+"#;
+        let cfg = load_from_str(src).expect("menu config");
+        assert_eq!(cfg.menu.placement, Placement::Monitor);
+        assert!(cfg.menu.reduced_motion);
+        assert!(cfg.menu.hold_release);
+        assert_eq!(
+            cfg.blades[0].blocks[0].description.as_deref(),
+            Some("does x")
+        );
+    }
+
+    #[test]
+    fn invalid_placement_rejected() {
+        let bad = "menu: {placement: everywhere}\nblades: []\n";
+        let e = load_from_str(bad).unwrap_err();
+        assert!(e.path.starts_with("yaml"), "got {}", e.path);
     }
 
     #[test]

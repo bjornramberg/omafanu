@@ -423,6 +423,30 @@ pub fn apply_blade_override(palette: &Palette, color: Option<&str>) -> Palette {
     resolved
 }
 
+/// Flat five-role palette for the pie UI, mapped from a resolved [`Palette`]:
+/// `bg` ← surface, `fg` ← primary text, `accent` ← hover/selection,
+/// `muted` ← secondary text, `border` ← hairlines. `muted` and `border`
+/// share the theme's muted tone by design (it is the border role).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiPalette {
+    pub bg: String,
+    pub fg: String,
+    pub accent: String,
+    pub muted: String,
+    pub border: String,
+}
+
+/// Map a resolved theme palette onto the flat UI roles.
+pub fn ui_palette(palette: &Palette) -> UiPalette {
+    UiPalette {
+        bg: palette.blade_bg.clone(),
+        fg: palette.blade_fg.clone(),
+        accent: palette.blade_hover.clone(),
+        muted: palette.blade_border.clone(),
+        border: palette.blade_border.clone(),
+    }
+}
+
 /// If hover text contrast is below WCAG 3.0, choose whichever of the theme
 /// light/dark label colors reads best.
 fn enforce_contrast(palette: &mut Palette) {
@@ -790,5 +814,41 @@ dark_foreground = "#0a0a0a"
 
         let selected = active_theme_dir_with(home.path().to_str().expect("utf-8 temp path"), "");
         assert_eq!(selected.as_deref(), Some(state_theme.as_path()));
+    }
+
+    #[test]
+    fn ui_palette_maps_resolved_roles() {
+        let resolved = builtin_fallback();
+        let ui = ui_palette(&resolved);
+        assert_eq!(ui.bg, resolved.blade_bg);
+        assert_eq!(ui.fg, resolved.blade_fg);
+        assert_eq!(ui.accent, resolved.blade_hover);
+        assert_eq!(ui.muted, resolved.blade_border);
+        assert_eq!(ui.border, resolved.blade_border);
+    }
+
+    #[test]
+    fn real_theme_files_parse_when_present() {
+        // Reads the machine's actual active theme (quattro state-home first,
+        // legacy symlink second). Skips gracefully where Omarchy is absent so
+        // CI stays green; fails loudly only on *parse* errors.
+        let Some(dir) = active_theme_dir() else {
+            return;
+        };
+        let raw = load_omarchy_palette(&dir)
+            .unwrap_or_else(|| panic!("active theme at {} yielded no palette", dir.display()));
+        for hex in [&raw.bg, &raw.fg, &raw.accent, &raw.border]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                parse_hex_color(hex).is_some(),
+                "non-hex token in real theme: {hex:?}"
+            );
+        }
+        let ui = ui_palette(&resolve_palette(&ThemeConfig::default()));
+        for role in [&ui.bg, &ui.fg, &ui.accent, &ui.muted, &ui.border] {
+            assert!(parse_hex_color(role).is_some(), "unresolved role: {role:?}");
+        }
     }
 }

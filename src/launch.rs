@@ -115,6 +115,7 @@ mod tests {
         Block {
             label: label.to_string(),
             icon: None,
+            description: None,
             exec,
             terminal,
         }

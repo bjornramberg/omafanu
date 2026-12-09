@@ -7,6 +7,17 @@ fn fail(code: i32, msg: impl std::fmt::Display) -> ! {
     std::process::exit(code);
 }
 
+/// Human-readable command summary for the hub subtitle when a block carries
+/// no `description`. Never logged — display only.
+fn exec_summary(block: &config::Block) -> String {
+    let argv = block.exec.argv();
+    let mut text = argv.join(" ");
+    if text.chars().count() > 64 {
+        text = text.chars().take(63).collect::<String>() + "…";
+    }
+    text
+}
+
 fn main() {
     // GTK4 opts into `ext_background_effect_manager_v1`, which tells the
     // compositor the client owns background effects — and GTK's default is
@@ -39,71 +50,107 @@ fn main() {
         .unwrap_or_else(|e| fail(2, format!("invalid config: {e}")));
     let cfg =
         config::load_from_str(&src).unwrap_or_else(|e| fail(2, format!("invalid config: {e}")));
-    let n_max = geometry::max_blades(&cfg.geometry);
-    if cfg.blades.len() > n_max {
+
+    // Flatten every block across blades into pie sectors, preserving launch
+    // coordinates. Blade `color` becomes the sector accent override.
+    let mut order: Vec<(usize, usize)> = Vec::new();
+    for (bi, blade) in cfg.blades.iter().enumerate() {
+        for (k, _) in blade.blocks.iter().enumerate() {
+            order.push((bi, k));
+        }
+    }
+    let n_max = geometry::max_sectors(&cfg.geometry);
+    if order.is_empty() {
+        fail(2, "invalid config: blades: must define at least 1 block");
+    }
+    if order.len() > n_max {
         fail(
             2,
             format!(
-                "invalid config: blades: got {}, maximum is {n_max} (N_max)",
-                cfg.blades.len()
+                "invalid config: items: got {}, maximum is {n_max} (N_max)",
+                order.len()
             ),
         );
     }
 
     // Theme: data-only sync with overrides and contrast guard (§6).
     let palette = theme::resolve_palette(&cfg.theme);
+    let ui_palette = theme::ui_palette(&palette);
 
-    // Compositor: which monitor holds the cursor (§3). Matching happens in
-    // logical space: the raw mode-pixel rect would misplace multi-monitor
-    // and scaled setups.
-    let (mons, cursor) =
+    // Compositor: focused monitor if the compositor names one, else the
+    // cursor's monitor, else the first. Matching happens in logical space.
+    let (mons, cursor, focused) =
         ui::fetch_compositor_state().unwrap_or_else(|e| fail(1, format!("compositor: {e}")));
+    if mons.is_empty() {
+        fail(1, "compositor: no monitors returned");
+    }
     let flat: Vec<hardening::Monitor> = mons.iter().map(ui::logical_rect).collect();
-    let index = ui::monitor_for_cursor(&flat, &cursor)
-        .unwrap_or_else(|| fail(1, "cursor is on no known monitor"));
+    let cursor_idx = ui::monitor_for_cursor(&flat, &cursor);
+    let index = focused
+        .filter(|&i| i < mons.len())
+        .or(cursor_idx)
+        .unwrap_or(0);
     let active = &mons[index];
     let logical = ui::to_logical_size(active);
-    let cursor_logical = ui::to_logical_point(active, cursor.x, cursor.y);
 
-    // Layout in the shifted frame (§5).
-    let counts: Vec<usize> = cfg.blades.iter().map(|b| b.blocks.len()).collect();
-    let layout = geometry::layout(&cfg.geometry, &counts, logical, cursor_logical)
+    // Origin: cursor-anchored (default) or monitor-centered, then clamped so
+    // the outer radius stays on screen. Hit-testing uses the shifted frame.
+    let wanted = match cfg.menu.placement {
+        config::Placement::Cursor => ui::to_logical_point(active, cursor.x, cursor.y),
+        config::Placement::Monitor => (logical.0 / 2.0, logical.1 / 2.0),
+    };
+    let layout = geometry::layout(&cfg.geometry, order.len(), logical, wanted)
         .unwrap_or_else(|e| fail(2, format!("invalid config: {e}")));
     let origin = (
-        cursor_logical.0 + layout.origin_shift.0,
-        cursor_logical.1 + layout.origin_shift.1,
-    );
-    let labels: Vec<Vec<String>> = cfg
-        .blades
-        .iter()
-        .map(|b| b.blocks.iter().map(|block| block.label.clone()).collect())
-        .collect();
-    let hover_colors: Vec<String> = cfg
-        .blades
-        .iter()
-        .map(|b| theme::apply_blade_override(&palette, b.color.as_deref()).blade_hover)
-        .collect();
-    let icons: Vec<Vec<Option<String>>> = cfg
-        .blades
-        .iter()
-        .map(|b| b.blocks.iter().map(|block| block.icon.clone()).collect())
-        .collect();
-    let tags: Vec<Option<String>> = cfg.blades.iter().map(|b| b.tag.clone()).collect();
-    let spec = ui::OverlaySpec::new(
-        logical,
-        origin,
-        cursor_logical,
-        cfg.geometry.inner_deadzone_px,
-        layout,
-        palette,
-        labels,
-        icons,
-        tags,
-        hover_colors,
+        wanted.0 + layout.origin_shift.0,
+        wanted.1 + layout.origin_shift.1,
     );
 
+    // Per-sector display data.
+    let items: Vec<ui::SectorDef> = order
+        .iter()
+        .enumerate()
+        .map(|(i, &(bi, k))| {
+            let blade = &cfg.blades[bi];
+            let block = &blade.blocks[k];
+            let accent = theme::apply_blade_override(&palette, blade.color.as_deref()).blade_hover;
+            let desc = block
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| exec_summary(block));
+            ui::SectorDef {
+                label: block.label.clone(),
+                icon: block.icon.clone(),
+                desc,
+                badge: if i < 9 {
+                    Some(((i as u8 + b'1') as char).to_string())
+                } else {
+                    None
+                },
+                accent,
+                blade: bi,
+                block: k,
+            }
+        })
+        .collect();
+    let hub_radius = geometry::hub_radius(layout.r_inner, cfg.geometry.inner_deadzone_px);
+    let spec = ui::OverlaySpec {
+        monitor: logical,
+        origin,
+        true_cursor: wanted,
+        hub_radius,
+        layout,
+        palette: ui_palette,
+        items,
+        reduced_motion: cfg.menu.reduced_motion,
+        hold_release: cfg.menu.hold_release,
+    };
+
     // Overlay. The layer surface is destroyed before this returns, so the
-    // blur fade starts cleanly; spawning happens only after return (§3, §7).
+    // blur fade starts cleanly; spawning happens only after return.
     match ui::shell::run_overlay(APP_ID, spec) {
         ui::OverlayOutcome::Dismissed => {}
         ui::OverlayOutcome::Selected { blade, block } => {
