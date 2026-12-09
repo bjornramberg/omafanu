@@ -103,6 +103,8 @@ pub struct SectorDef {
     pub desc: String,
     pub badge: Option<String>,
     pub accent: String,
+    /// Blade tag, shown once per blade (first sector only). `None` hides it.
+    pub tag: Option<String>,
     pub blade: usize,
     pub block: usize,
 }
@@ -384,6 +386,7 @@ pub mod shell {
                                 desc: &it.desc,
                                 badge: it.badge.as_deref(),
                                 accent: &it.accent,
+                                tag: it.tag.as_deref(),
                             })
                             .collect();
                         state.texts.replace(Some(render::build_texts(cr, &items)));
@@ -422,6 +425,7 @@ pub mod shell {
                             desc: &it.desc,
                             badge: it.badge.as_deref(),
                             accent: &it.accent,
+                            tag: it.tag.as_deref(),
                         })
                         .collect();
                     let blank = render::HubLook { title: "", sub: "" };
@@ -917,6 +921,7 @@ mod tests {
                 desc: &descs[i],
                 badge: Some(badges[i].as_str()),
                 accent: &accents[i],
+                tag: None,
             })
             .collect();
         let surface =

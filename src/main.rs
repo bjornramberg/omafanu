@@ -107,6 +107,7 @@ fn main() {
     );
 
     // Per-sector display data.
+    let mut seen_blades = std::collections::HashSet::new();
     let items: Vec<ui::SectorDef> = order
         .iter()
         .enumerate()
@@ -114,6 +115,12 @@ fn main() {
             let blade = &cfg.blades[bi];
             let block = &blade.blocks[k];
             let accent = theme::apply_blade_override(&palette, blade.color.as_deref()).blade_hover;
+            // One tag per blade, on its first sector.
+            let tag = if seen_blades.insert(bi) {
+                blade.tag.clone()
+            } else {
+                None
+            };
             let desc = block
                 .description
                 .as_deref()
@@ -131,6 +138,7 @@ fn main() {
                     None
                 },
                 accent,
+                tag,
                 blade: bi,
                 block: k,
             }

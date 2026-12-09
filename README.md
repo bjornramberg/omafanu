@@ -1,12 +1,14 @@
 # omafanu
 
-A single-shot, cursor-anchored **radial launcher for Hyprland** (built for Omarchy).
+A single-shot, cursor-anchored **radial pie menu for Hyprland** (built for Omarchy).
 
-Press a hotkey and a fan of blades springs open exactly where your cursor is,
-the desktop blurring behind it. Each blade is a group; each block along a
-blade runs one app or script. Left-click once — the fan closes, your command
-launches detached, and the blur fades away. Nothing stays resident, nothing
-indexes your system, nothing to configure beyond one YAML file.
+Press a hotkey and a fan of equal annular sectors springs open exactly where
+your cursor is, the desktop blurring behind it. Each sector runs one app or
+script. Hover or arrow-key to a sector — its full name and description show
+in the center hub — left-click or Enter to launch, and the menu is already
+gone: the surface is destroyed before your command spawns, so the blur fades
+away. Nothing stays resident, nothing indexes your system, nothing to
+configure beyond one YAML file.
 
 ## Install
 
@@ -36,16 +38,26 @@ theme:
   omarchy_sync: true   # follow the active Omarchy theme; non-null hex wins
 
 geometry:
-  base_size: M         # S | M | L | XL (innermost block size)
-  step_percent: 20     # 10 | 20 | 30 (each outward block grows by this %)
-  start_angle_deg: -90 # -90 = first blade points straight up
+  base_size: M         # S | M | L | XL (sector radii scale)
+  step_percent: 20     # 10 | 20 | 30 (validated; reserved for two-ring mode)
+  start_angle_deg: -90 # -90 = first sector points straight up (12 o'clock)
+  inner_deadzone_px: 28
+  angular_gap_px: 6    # constant-width gap between sectors
+
+menu:
+  placement: cursor   # or: monitor (fan opens centered on the monitor)
+  reduced_motion: false
+  hold_release: false # releasing Super launches the current selection
 
 blades:
   - name: "Daily"
-    color: null        # optional per-blade hover override
+    color: null        # optional per-blade accent override
+    tag: "daily"       # optional tag shown just outside the hub
     blocks:
       - label: "Terminal"
+        icon: ""       # optional Nerd Font glyph, centered above the label
         exec: "alacritty"
+        description: "GPU-accelerated terminal"  # optional hub subtitle
       - label: "Disk Check"
         exec: ["sh", "-c", "df -h; read -n 1"]
         terminal: true # run inside your default terminal
@@ -56,16 +68,19 @@ Execution is direct `argv` — never a shell string. A leading `~` expands to
 `terminal: true` resolves `$TERMINAL` first, then the fallback probe
 (`ghostty`, `kitty`, `alacritty`, `foot`, `wezterm`).
 
-Geometry notes: the fan always spreads blades evenly over 360°, the blade
-count is capped by hub geometry (`N_max`, printed if you exceed it), and the
-fan shifts inward with a tether line when your cursor is near a screen edge.
+Geometry notes: sectors always spread evenly over 360° (index 0 at 12 o'clock,
+clockwise), the item count is capped by hub geometry (`N_max`, printed if you
+exceed it, hard cap 12), and the fan shifts inward when your cursor is near a
+screen edge. All text stays upright; hover or keyboard focus fills the sector
+with the accent color, and number badges 1–9 launch directly.
 
 ## How it works
 
-- **Overlay**: fullscreen `OVERLAY` layer-shell surface on the cursor's
-  monitor, `EXCLUSIVE` keyboard while open. Blades are drawn as Cairo annular
-  sectors; hover and clicks use analytical polar hit-testing, never bounding
-  boxes.
+- **Overlay**: fullscreen `OVERLAY` layer-shell surface on the focused (or
+  cursor's) monitor, `EXCLUSIVE` keyboard while open. Items are drawn as
+  Cairo annular sectors with constant-width gaps, upright pangocairo text,
+  and a center hub; hover and clicks use analytical polar hit-testing that
+  matches the drawn wedges exactly.
 - **Theme**: reads the active Omarchy palette as data (state-home theme dir,
   legacy symlink, or `colors.toml`), applies your overrides with a WCAG
   contrast guard. Switching themes needs no config edit.

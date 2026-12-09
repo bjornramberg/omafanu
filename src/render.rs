@@ -19,6 +19,8 @@ pub struct SectorItem<'a> {
     pub desc: &'a str,
     pub badge: Option<&'a str>,
     pub accent: &'a str,
+    /// Blade tag, shown once per blade (first sector only). `None` draws nothing.
+    pub tag: Option<&'a str>,
 }
 
 /// Hub content: hovered/selected item, or empty when nothing is selected.
@@ -165,6 +167,14 @@ fn rgba(hex: &str, alpha: f64) -> (f64, f64, f64, f64) {
     )
 }
 
+fn pango_layout(pctx: &pango::Context, text: &str, font: &str) -> pango::Layout {
+    let layout = pango::Layout::new(pctx);
+    layout.set_text(text);
+    layout.set_font_description(Some(&pango::FontDescription::from_string(font)));
+    layout.set_alignment(pango::Alignment::Center);
+    layout
+}
+
 fn show_centered(cr: &cairo::Context, layout: &pango::Layout, x: f64, y: f64) {
     let (w, h) = layout.pixel_size();
     cr.move_to(x - f64::from(w) / 2.0, y - f64::from(h) / 2.0);
@@ -190,6 +200,7 @@ pub fn draw_menu(cr: &cairo::Context, spec: &MenuDraw, texts: &TextCache) {
     let ao = gap_inset(spec.layout.gap_px, r_out);
     let c = sector_corner_radius(r_in, r_out, slot);
     let pal = spec.palette;
+    let pctx = pangocairo::functions::create_context(cr);
 
     for (i, blade) in spec.layout.blades.iter().enumerate() {
         let Some(item) = spec.items.get(i) else {
@@ -230,14 +241,23 @@ pub fn draw_menu(cr: &cairo::Context, spec: &MenuDraw, texts: &TextCache) {
             cr.set_source_rgba(r, g, b, 0.8 * a);
         }
         let _ = cr.fill_preserve();
-        if !hovered {
-            let (r, g, b, _) = rgba(&pal.border, 1.0);
-            cr.set_source_rgba(r, g, b, a);
-            cr.set_line_width(1.0);
+        if hovered {
+            let (ar, ag, ab, _) = rgba(item.accent, 1.0);
+            cr.set_source_rgba(ar, ag, ab, a);
+            cr.set_line_width(2.0);
             let _ = cr.stroke();
         } else {
-            cr.new_path();
+            let (lr, lg, lb, _) = rgba(&pal.fg, 1.0);
+            cr.set_source_rgba(lr, lg, lb, 0.22 * a);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
         }
+        // 1px inner highlight along the radially outward edge, inset 2px.
+        cr.new_path();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10 * a);
+        cr.set_line_width(1.0);
+        cr.arc(ox, oy, r_out - 2.0, a0 + ao, a1 - ao);
+        let _ = cr.stroke();
 
         // Content: icon over label, upright, clipped to the sector.
         let has_text = item.icon.map(|s| !s.trim().is_empty()).unwrap_or(false)
@@ -295,32 +315,45 @@ pub fn draw_menu(cr: &cairo::Context, spec: &MenuDraw, texts: &TextCache) {
                     }
                 }
             }
-            // Number badge near the outer edge.
-            if let (Some(_), Some(badge)) =
-                (item.badge, texts.badges.get(i).and_then(|o| o.as_ref()))
-            {
-                let (mr, mg, mb, _) = rgba(&pal.muted, 1.0);
-                cr.set_source_rgba(mr, mg, mb, 0.9 * a);
-                let br = r_out - 16.0;
-                show_centered(
-                    cr,
-                    badge,
-                    ox + br * blade.center_angle.cos(),
-                    oy + br * blade.center_angle.sin(),
-                );
-            }
+        }
+        // Number badge near the outer edge.
+        if let (Some(_), Some(badge)) = (item.badge, texts.badges.get(i).and_then(|o| o.as_ref())) {
+            let (mr, mg, mb, _) = rgba(&pal.muted, 1.0);
+            cr.set_source_rgba(mr, mg, mb, 0.9 * a);
+            let br = r_out - 16.0;
+            show_centered(
+                cr,
+                badge,
+                ox + br * blade.center_angle.cos(),
+                oy + br * blade.center_angle.sin(),
+            );
+        }
+        // Blade tag: 9px uppercase at 0.45 fg, just outside the hub.
+        if let Some(tag) = item.tag.filter(|s| !s.trim().is_empty()) {
+            let upper = tag.to_uppercase();
+            let layout = pango_layout(&pctx, &upper, "Sans 9");
+            let (mr, mg, mb, _) = rgba(&pal.fg, 1.0);
+            cr.set_source_rgba(mr, mg, mb, 0.45 * a);
+            let r_tag = spec.hub_radius + 8.0;
+            show_centered(
+                cr,
+                &layout,
+                ox + r_tag * blade.center_angle.cos(),
+                oy + r_tag * blade.center_angle.sin(),
+            );
         }
         cr.restore().unwrap_or_default();
     }
 
     // Hub: filled circle + 1px stroke; title + sub, ellipsized to hub width.
     let r_hub = spec.hub_radius;
-    let (br, bg, bb, _) = rgba(&pal.bg, 1.0);
-    cr.set_source_rgba(br, bg, bb, 0.9 * a);
+    cr.new_path();
+    let (hbr, hbg, hbb, _) = rgba(&pal.bg, 1.0);
+    cr.set_source_rgba(hbr, hbg, hbb, 0.9 * a);
     cr.arc(ox, oy, r_hub, 0.0, 2.0 * std::f64::consts::PI);
     let _ = cr.fill_preserve();
-    let (or_, og, ob, _) = rgba(&pal.border, 1.0);
-    cr.set_source_rgba(or_, og, ob, a);
+    let (hor, hog, hob, _) = rgba(&pal.border, 1.0);
+    cr.set_source_rgba(hor, hog, hob, a);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
 
@@ -362,6 +395,7 @@ pub fn draw_menu(cr: &cairo::Context, spec: &MenuDraw, texts: &TextCache) {
         // Idle hub: center dot.
         let (fr, fg, fb, _) = rgba(&pal.fg, 1.0);
         cr.set_source_rgba(fr, fg, fb, 0.5 * a);
+        cr.new_path();
         cr.arc(ox, oy, 3.0, 0.0, 2.0 * std::f64::consts::PI);
         let _ = cr.fill();
     }
@@ -400,6 +434,7 @@ mod tests {
                 desc: "run a",
                 badge: Some("1"),
                 accent: pal.accent.as_str(),
+                tag: None,
             },
             SectorItem {
                 icon: None,
@@ -407,6 +442,7 @@ mod tests {
                 desc: "run b",
                 badge: Some("2"),
                 accent: pal.accent.as_str(),
+                tag: None,
             },
             SectorItem {
                 icon: None,
@@ -414,6 +450,7 @@ mod tests {
                 desc: "run c",
                 badge: Some("3"),
                 accent: pal.accent.as_str(),
+                tag: Some("demo"),
             },
         ];
         let hub = HubLook { title: "", sub: "" };
