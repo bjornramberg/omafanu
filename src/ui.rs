@@ -1077,7 +1077,7 @@ mod tests {
         let tags: Vec<Option<String>> = vec![None];
         let hover_colors = vec![palette.blade_hover.clone()];
         #[allow(clippy::too_many_arguments)]
-        fn mk_spec<'a>(
+        fn mk_spec(
             layout: FanLayout,
             palette: Palette,
             labels: Vec<Vec<String>>,
